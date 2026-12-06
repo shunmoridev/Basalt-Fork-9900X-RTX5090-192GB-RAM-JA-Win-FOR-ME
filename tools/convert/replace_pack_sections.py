@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import struct
 from pathlib import Path
 
 import model_sections as sections
@@ -35,9 +37,39 @@ def clone(base: ModelFile, out: Path, replacements: dict[str, Path | bytes]) -> 
         partial.unlink(missing_ok=True)
 
 
-def replace_pack(src: Path, out: Path, replacements: dict[str, Path], *, drafter: Path | None = None) -> None:
+def check_head_i8(base: ModelFile, path: Path, meta: bytes) -> None:
+    record = json.loads(base.read("meta"))["head_i8"]
+    effective = json.loads(meta)["head_i8"]
+    fields = ("section", "in", "out", "bytes", "align", "scales_offset", "scale")
+    if any(record[key] != effective[key] for key in fields):
+        raise ValueError("head_i8 replacement must keep the source layout")
+    width, rows, align = (record[key] for key in ("in", "out", "align"))
+    if width <= 0 or rows <= 0 or align <= 0:
+        raise ValueError("invalid head_i8 dimensions or alignment")
+    scales = width * rows + (-width * rows) % align
+    end = scales + 4 * rows
+    size = end + (-end) % align
+    if (record["section"] != "head_i8" or record["scale"] != "fp32" or record["scales_offset"] != scales
+            or record["bytes"] != size or base.section("head_i8")[1] != size):
+        raise ValueError("invalid head_i8 section layout in the source pack")
+    if path.stat().st_size != size:
+        raise ValueError(f"head_i8 replacement must contain {size} bytes")
+    with path.open("rb") as handle:
+        handle.seek(scales)
+        raw = handle.read(4 * rows)
+    if len(raw) != 4 * rows or any(not math.isfinite(s) or s < 0 for (s,) in struct.iter_unpack("<f", raw)):
+        raise ValueError("head_i8 replacement has invalid row scales")
+
+
+def replace_pack(src: Path, out: Path, replacements: dict[str, Path], *, drafter: Path | None = None,
+                 head_i8: Path | None = None) -> None:
     base = ModelFile(str(src))
     data: dict[str, Path | bytes] = dict(replacements)
+    if head_i8 is not None:
+        if "head_i8" in data:
+            raise ValueError("head_i8 was specified twice")
+        check_head_i8(base, head_i8, replacements["meta"].read_bytes() if "meta" in data else base.read("meta"))
+        data["head_i8"] = head_i8
     if not drafter and "mtp/draft_vocab" not in data:
         clone(base, out, data)
         return
@@ -74,6 +106,7 @@ def main() -> None:
     parser.add_argument("--replace", metavar="SECTION=FILE", action="append", default=[],
                         help="Replace a section. Include related indexes and metadata when the layout changes.")
     parser.add_argument("--drafter", type=Path, help="Replace Qwen4Exp DFlash2 from its safetensors directory.")
+    parser.add_argument("--replace-head-i8", type=Path, help="Replace head_i8 with an INT8 code and FP32 scale section of the same shape.")
     args = parser.parse_args()
     replacements = {}
     for item in args.replace:
@@ -81,10 +114,10 @@ def main() -> None:
         if not separator or not name or not path or name in replacements:
             parser.error(f"expected one SECTION=FILE per section, got {item!r}")
         replacements[name] = Path(path)
-    if not replacements and args.drafter is None:
-        parser.error("supply --replace or --drafter")
+    if not replacements and args.drafter is None and args.replace_head_i8 is None:
+        parser.error("supply --replace, --drafter or --replace-head-i8")
     try:
-        replace_pack(args.source, args.output, replacements, drafter=args.drafter)
+        replace_pack(args.source, args.output, replacements, drafter=args.drafter, head_i8=args.replace_head_i8)
     except (KeyError, OSError, ValueError, sections.ConvertError) as exc:
         parser.exit(1, f"replace-pack: {exc}\n")
     print(f"done: {args.output} ({args.output.stat().st_size} bytes)")

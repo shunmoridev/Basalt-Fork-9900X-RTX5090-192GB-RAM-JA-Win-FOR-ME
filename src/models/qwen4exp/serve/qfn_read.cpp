@@ -2,7 +2,9 @@
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "qfn_read.hpp"
+#include <fstream>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -10,6 +12,67 @@ namespace {
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
 constexpr int kFullRing = 1 << 20;
 }  // namespace
+
+bool QfnRead::dump_prefill_head(const float* residual, int64_t rows, int64_t pos, std::string& err) const {
+    using namespace basalt::kernels;
+    const auto& g = rt_.g;
+    const auto* norm = rt_.wt.find("output_hc_norm.weight");
+    const auto* down = rt_.wt.find("output_hc_down.weight");
+    const auto* up = rt_.wt.find("output_hc_up.weight");
+    if (g.n_embd != 2048 || g.dense() || !hc_fused_supported() || !norm || !down || !up) {
+        err = "prehead dump: the fused 2048-wide output mixer is required";
+        return false;
+    }
+    constexpr int tile = 8;
+    const int64_t width = g.n_embd, hc_width = g.hc * width;
+    const auto stream = (cudaStream_t) rt_.main_cs;
+    float* scratch = nullptr;
+    const size_t count = (size_t) tile * (hc_width + g.hc_lr + g.hc) + (size_t) rows * width;
+    if (cudaMalloc(&scratch, count * sizeof(float)) != cudaSuccess) {
+        err = "prehead dump: could not allocate output mixer scratch";
+        return false;
+    }
+    const std::unique_ptr<float, decltype(&cudaFree)> owner(scratch, cudaFree);
+    HcFusedArgs mixer;
+    mixer.n_embd = (int) width;
+    mixer.w_norm = (const float*) norm->data;
+    mixer.w_down = (const uint16_t*) down->data;
+    mixer.w_up = (const uint16_t*) up->data;
+    mixer.xn = scratch;
+    mixer.lo = mixer.xn + tile * hc_width;
+    mixer.rs = mixer.lo + tile * g.hc_lr;
+    float* mixed = mixer.rs + tile * g.hc;
+    for (int64_t t = 0; t < rows; t += tile) {
+        mixer.T = (int) std::min<int64_t>(tile, rows - t);
+        mixer.R = residual + t * hc_width;
+        mixer.R_out = const_cast<float*>(mixer.R);   // apply=false: prefill has already written the final residual
+        mixer.mixed = mixed + t * width;
+        hc_fused_read(mixer, stream);
+    }
+    std::vector<int32_t> tokens((size_t) rows);
+    for (int64_t t = 0; t < rows; ++t) tokens[(size_t) t] = (int32_t) ids[pos + t];
+    return dump_prehead(rt_.o.diag_dump, mixed, stream, tokens.data(), pos, rows, width, false, err);
+}
+
+bool dump_prehead(const std::string& dir, const float* device, cudaStream_t stream,
+                  const int32_t* ids, int64_t pos, int64_t rows, int64_t width, bool verifier, std::string& err) {
+    std::vector<float> hidden((size_t) rows * width);
+    const size_t bytes = hidden.size() * sizeof(float);
+    if (cudaMemcpyAsync(hidden.data(), device, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "prehead dump: could not read the head inputs";
+        return false;
+    }
+    const int64_t header[] = {pos, rows, width, verifier ? 1 : 0};
+    std::ofstream out(dir + "/prehead.bin", std::ios::binary | std::ios::app);
+    out.write(reinterpret_cast<const char*>(header), sizeof(header));
+    out.write(reinterpret_cast<const char*>(ids), rows * sizeof(int32_t));
+    out.write(reinterpret_cast<const char*>(hidden.data()), bytes);
+    out.close();
+    if (out) return true;
+    err = "prehead dump: could not write " + dir + "/prehead.bin";
+    return false;
+}
 
 // the batched path's slots are lent just before its first run and given back (refilled) before a window
 // reads - so the windows always see the whole expert cache - or once the prompt is read
@@ -297,8 +360,13 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    if (!rt_.o.diag_dump.empty() && (rt_.multi_gpu || !rt_.native_head.i8())) {
+        e = "prehead dump: requires a single GPU and head_i8";
+        return false;
+    }
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+        if (!rt_.o.diag_dump.empty() && !dump_prefill_head(R_rows, T, p0, ce)) return false;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
@@ -315,7 +383,9 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     };
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
-    const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+    const SplitPlan split = rt_.o.diag_dump.empty()
+        ? split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr)
+        : SplitPlan{};
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
     bool ran = true;
     if (ok) {
