@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -78,10 +79,27 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
+    else if (a == "--ja-anti-cn") o.ja_anti_cn = true;
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
-        if (o.drafter != "mtp" && o.drafter != "dflash2") { basalt::log::error("basalt", "--drafter: mtp or dflash2"); { code = 2; return true; } }
+        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dual") {
+            basalt::log::error("basalt", "--drafter: mtp, dflash2 or dual");
+            code = 2;
+        }
+    }
+    else if (a == "--dual-promote" || a == "--dual-demote" || a == "--dual-probe-after") {
+        const char* raw = args.next(a.c_str());
+        char* end = nullptr;
+        const float value = std::strtof(raw, &end);
+        const bool probe = a == "--dual-probe-after";
+        if (end == raw || *end != '\0' || !std::isfinite(value) ||
+            (probe ? value < 6 || value > 10000 || std::floor(value) != value : value < 1 || value > 8)) {
+            basalt::log::error("basalt", "%s needs %s", a.c_str(), probe ? "an integer in [6, 10000]" : "a number in [1, 8]");
+            code = 2;
+        } else if (probe) o.dual.probe_after = (int) value;
+        else if (a == "--dual-promote") o.dual.promote = value;
+        else o.dual.demote = value;
     }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});

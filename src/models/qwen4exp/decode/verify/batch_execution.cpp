@@ -338,6 +338,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     bool pen_any = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+        sp.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (!pen) sp.penalty_last_n = 0;
@@ -354,7 +355,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         const basalt::kernels::SamplerParams& sp = rows[(size_t) t];
         const bool pen = sp.penalty_last_n > 0;
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        if (greedy && !pen) continue;   // the recorded greedy pick stands
+        if (greedy && !pen && sp.logit_bias == nullptr) continue;   // the recorded greedy pick stands
         if (batched && !greedy) continue;
         basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
                                        pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,

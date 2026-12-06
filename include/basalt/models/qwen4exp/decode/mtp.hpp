@@ -150,6 +150,7 @@ public:
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
+    void set_standing_bias(const float* device_bias) { standing_bias_ = device_bias; }
     bool use_store(int id, std::string& err);
     /// Store `id`'s (a slot's) rotary position offset: the rows of the image position table its conversation reads
     /// (range * cells, as Verifier::set_slot_rope_offset); every draft cell's rope position is cell + offset.
@@ -181,6 +182,8 @@ public:
     /// The same, later: the rows are kept and their cells are computed by the next `draft_seq` (or `flush`) of the
     /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
     bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    /// The next draft will compute this suffix itself from the verifier's live rows.
+    void trim_deferred(int id, int64_t cell0);
     bool flush(int id, std::string& err);
     /// Whether `defer_rows` has its buffers (the drafter keeps K/V stores).
     bool can_defer() const { return !pend_R_.empty(); }
@@ -316,6 +319,7 @@ private:
     bool lazy_stores_ = false;
     int n_stores_ = 0, cur_ = 0;
     std::vector<int32_t> rope_off_;   ///< per store: the rotary position offset (set_rope_offset)
+    const float* standing_bias_ = nullptr;
     int32_t rope_off() const { return (size_t) cur_ < rope_off_.size() ? rope_off_[(size_t) cur_] : 0; }
     std::vector<int64_t> store_hi_;
     std::vector<int64_t> store_cells_;   ///< set_stores: the slots' contexts

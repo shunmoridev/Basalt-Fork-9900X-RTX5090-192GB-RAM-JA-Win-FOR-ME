@@ -71,13 +71,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the pack's block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
         // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
+        const bool dual = o.drafter == "dual" && (!o.spec_given || o.spec >= 2);
+        if (dual && (!o.serve || !one_card || !has_mtp || srcs.dflash2.empty()))
+            return fatal_start_error("--drafter dual needs serving on one GPU and a pack with both MTP and DFlash2");
+        if (dual && o.dual.demote >= o.dual.promote)
+            return fatal_start_error("--dual-demote needs to be lower than --dual-promote");
+        if (o.think_temperatures.configured() && !o.serve)
+            return fatal_start_error("phase temperatures need --serve");
+        if (o.ja_anti_cn && (!o.serve || !one_card))
+            return fatal_start_error("--ja-anti-cn needs serving on one GPU");
         const bool block = !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
+                           (dual || o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (block) o.dflash2 = o.model;
-        else if (has_mtp) o.mtp = o.model;
+        if ((!block || dual) && has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {

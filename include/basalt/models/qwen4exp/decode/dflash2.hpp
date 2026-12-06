@@ -55,6 +55,7 @@ struct Dflash2Config {
 
 class Dflash2Drafter {
 public:
+    void set_standing_bias(const float* device_bias) { standing_bias_ = device_bias; }
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
@@ -113,6 +114,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    const float* standing_bias_ = nullptr;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;

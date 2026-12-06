@@ -330,14 +330,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
-        if (T == 1 && screen_ != nullptr && diag_ == nullptr) {   // the screened whole vocabulary
+        if (T == 1 && screen_ != nullptr && diag_ == nullptr && standing_bias_ == nullptr) {   // the screened whole vocabulary
             basalt::kernels::q80_screen_top1(screen_, head_->weights(), xq_, (int) N, n_vocab_, screen_scr_, out_ids_, cs,
                                              nullptr, probs_, head_->planes());
             return true;
         }
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
         // another order: last bits)
-        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
+        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr && standing_bias_ == nullptr &&
             (head_->type() == 13
                  ? basalt::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
                                                    proxy_scratch_, cs)
@@ -348,7 +348,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
                                                    rows_mapped_)))
             return true;
-        if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
+        if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr && standing_bias_ == nullptr &&
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
@@ -377,6 +377,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (diag_ != nullptr && T == 1)   // the step's logits to the host, for the draft-tree study
             cudaMemcpyAsync(diag_ + (size_t) chain_j_ * (size_t) diag_stride_, head_logits_, (size_t) nv * sizeof(float),
                             cudaMemcpyDeviceToHost, cs);
+        if (standing_bias_ != nullptr) add_vocab_bias(head_logits_, T, (int) nv, standing_bias_, sub ? dvocab_ : nullptr, cs);
         if (sample_greedy_top_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, cs))
             return true;
         SamplerParams sp;

@@ -78,15 +78,17 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             o.top_p = v;
         }
-        else if (a == "--temperature") {
-            const char* raw = next("--temperature");
+        else if (a == "--temperature" || a == "--think-temp" || a == "--answer-temp") {
+            const char* raw = next(a.c_str());
             char* end = nullptr;
             const float v = std::strtof(raw, &end);
             if (end == raw || *end != '\0' || !std::isfinite(v) || v < 0.0f) {
-                basalt::log::error("basalt", "--temperature needs a finite number >= 0");
+                basalt::log::error("basalt", "%s needs a finite number >= 0", a.c_str());
                 return 2;
             }
-            o.temperature = v;
+            if (a == "--think-temp") o.think_temperatures.think = v;
+            else if (a == "--answer-temp") o.think_temperatures.answer = v;
+            else o.temperature = v;
         }
         else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_given = true; }
         else if (a == "--pool-affinity") {

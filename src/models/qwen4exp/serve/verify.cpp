@@ -179,6 +179,10 @@ int QfnEngine::init_verify() {
     }
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (!o.standing_logit_bias.empty() && !ver.set_logit_bias(o.standing_logit_bias, err)) {
+        basalt::log::error("basalt serve", "%s", err.c_str());
+        return 1;
+    }
     if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             std::vector<basalt::core::SessionState*> ptrs;

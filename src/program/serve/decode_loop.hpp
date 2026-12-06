@@ -46,6 +46,10 @@ Flow Request::decode_loop(B& b) {
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        if (phase_temperature.active() && ppl == nullptr) {
+            req_sp.temperature = phase_temperature.temperature();
+            req_sp.greedy = req_sp.temperature == 0.0f;
+        }
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
@@ -134,6 +138,11 @@ Flow Request::decode_loop(B& b) {
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
+        const auto cap_phase = [&] {
+            if (phase_temperature.active() && ppl == nullptr)
+                a = e0 + phase_temperature.prefix(outv.data() + e0, a - e0 + 1) - 1;
+        };
+        cap_phase();
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
             bool cont_ok = false;
@@ -150,7 +159,7 @@ Flow Request::decode_loop(B& b) {
                 if (miss < 0) break;
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
-                    req_bias,
+                    logit_bias(),
                     [&](const std::vector<float>& bias, int32_t& t) { return b.resample_row(miss, p, bias, t, runtime_.err); },
                     [&](std::vector<float>& lg) {
                         lg.resize((size_t) runtime_.n_vocab);
@@ -172,10 +181,12 @@ Flow Request::decode_loop(B& b) {
                 ++grammar_resamples;
                 const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
                 if (!cont_ok || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
+                    phase_temperature.prefix(outv.data() + e0, miss - e0 + 2) == miss - e0 + 1 ||
                     produced_n + cur_rr.emit >= max_new)
                     break;
                 a = miss + 1;
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                cap_phase();
                 emit_a = a;
                 scan_from = miss + 1;
             }
@@ -218,10 +229,13 @@ Flow Request::decode_loop(B& b) {
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
+        if (rr.emit > 0 && ppl == nullptr) draft_keep_pick(outv[(size_t) (e0 + rr.emit - 1)], will_draft);
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        if (phase_temperature.active() && ppl == nullptr)
+            for (int i = e0; i < e0 + rr.emit; ++i) phase_temperature.commit(outv[(size_t) i]);
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
         draft_offered += T - 1 - e0;
         draft_accepted += std::max(0, emit_a - e0);

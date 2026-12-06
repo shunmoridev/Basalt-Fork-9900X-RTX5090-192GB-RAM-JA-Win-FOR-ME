@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
+#include "ja_guard.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -477,20 +478,47 @@ int sessions(Context& context) {
     const int64_t n_vocab = wo->ne1;
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
-    if (o.serve && o.grammar) {
+    std::unique_ptr<basalt::core::DeviceArena> standing_draft_bias;
+    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn)) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
         basalt::program::grammar::PackVocab pv;
         if (!basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
             !basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr))
-            return fatal_start_error("--grammar on: the pack has no tokenizer files: " + gerr);
+            return fatal_start_error("the pack has no tokenizer files: " + gerr);
         std::vector<int32_t> ends;
         for (int64_t e : o.eos_ids) ends.push_back((int32_t) e);
         if (!basalt::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
                                                        std::string_view((const char*) tj.data(), tj.size()),
                                                        (size_t) n_vocab, ends, pv, gerr))
-            return fatal_start_error("--grammar on: " + gerr);
-        grammar_vocab = std::move(pv);
+            return fatal_start_error("pack tokenizer: " + gerr);
+        if (o.think_temperatures.configured()) {
+            if (pv.think_open < 0 || pv.think_close < 0 || pv.think_open == pv.think_close)
+                return fatal_start_error("phase temperatures need thinking markers in the pack tokenizer");
+            o.think_temperatures.open = pv.think_open;
+            o.think_temperatures.close = pv.think_close;
+            basalt::log::info("basalt sampling", "think_open=%d think_close=%d", pv.think_open, pv.think_close);
+        }
+        if (o.ja_anti_cn) {
+            o.standing_logit_bias.resize((size_t) n_vocab);
+            int penalized = 0;
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                if (!non_japanese_kanji(pv.vocab->bytes(i))) continue;
+                o.standing_logit_bias[(size_t) i] = -8.0f;
+                ++penalized;
+            }
+            if (mtp_on || df_on) {
+                const size_t bytes = (size_t) n_vocab * sizeof(float);
+                standing_draft_bias = std::make_unique<basalt::core::DeviceArena>(bytes);
+                auto* bias = static_cast<float*>(standing_draft_bias->alloc(bytes));
+                if (cudaMemcpy(bias, o.standing_logit_bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fatal_start_error("Japanese logit bias upload failed");
+                mtp.set_standing_bias(bias);
+                dflash2.set_standing_bias(bias);
+            }
+            basalt::log::info("basalt sampling", "Japanese guard penalizes %d tokens", penalized);
+        }
+        if (o.grammar) grammar_vocab = std::move(pv);
     }
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0

@@ -321,6 +321,11 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
+        if (dual_on()) {
+            const int store = batch_spec ? b : mtp.main_store();
+            mtp.trim_deferred(store, r.pos);
+            if (!mtp.flush(store, e)) return 1;
+        }
         if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);

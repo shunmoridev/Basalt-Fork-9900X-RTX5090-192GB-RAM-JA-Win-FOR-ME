@@ -109,6 +109,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    if (sl.phase_temperature.active()) {
+        sp.temperature = sl.phase_temperature.temperature();
+        sp.greedy = sp.temperature == 0.0f;
+    }
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
@@ -158,6 +162,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     if (!slot_window_accept(b, w)) return false;
     basalt::model::ModelSession* s = &slot_session(b);
     const Clock::time_point kept0 = Clock::now();
+    if (!w.line.empty()) s->draft_keep_pick(bs[(size_t) b].x, w.want > 0);
     if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
@@ -209,6 +214,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    a = sl.phase_temperature.prefix(out_.data(), a + 1) - 1;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.guard != nullptr && sl.guard->on()) {
@@ -233,7 +239,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
-                {},
+                o.standing_logit_bias,
                 [&](const std::vector<float>& bias, int32_t& t) {
                     const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
                     if (!r.ok()) why = r.message;
@@ -261,8 +267,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
                 sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
                 break;
+            if (sl.phase_temperature.prefix(out_.data(), miss + 2) == miss + 1) break;
             a = miss + 1;
             while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+            a = sl.phase_temperature.prefix(out_.data(), a + 1) - 1;
             emit_a = a;
             scan_from = miss + 1;
         }
@@ -287,6 +295,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
+        sl.phase_temperature.commit(y);
         if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -440,6 +449,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    slot_session(b).request_drafter_end();
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
@@ -635,6 +645,8 @@ bool Runtime::drain_split_pipeline() {
         job->wins[k].round0 = job->t0;
         job->wins[k].solo = job->n_act == 1;
         if (!slot_window_accept(b, job->wins[k])) return false;
+        if (!job->wins[k].line.empty())
+            job->ss[k]->draft_keep_pick(bs[(size_t) b].x, job->wins[k].want > 0);
         kept.push_back(job->wins[k].kept);
         if (job->confident && job->wins[k].want > 0) job->wins[k].want = kSpecMax;
         else
@@ -788,6 +800,8 @@ bool Runtime::batch_round() {
             job.wins[k].round0 = job.t0;
             job.wins[k].solo = job.n_act == 1;
             if (!slot_window_accept(b, job.wins[k])) return false;
+            if (!job.wins[k].line.empty())
+                job.ss[k]->draft_keep_pick(bs[(size_t) b].x, job.wins[k].want > 0);
             kept.push_back(job.wins[k].kept);
             if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
             else
@@ -1149,6 +1163,7 @@ bool Runtime::batch_round() {
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            if (!wins[i].line.empty()) slot_session(act[i]).draft_keep_pick(bs[(size_t) act[i]].x, wins[i].want > 0);
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));

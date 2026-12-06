@@ -300,6 +300,11 @@ public:
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
+    /// Request-scoped drafter state. The last accepted pick is available before the target window commits.
+    virtual void request_drafter_begin() {}
+    virtual void request_drafter_end() {}
+    virtual void draft_keep_pick(int32_t, bool) {}
+    virtual bool keeps_inactive_draft_history() const { return false; }
     /// A hook the next draft_begin may run once its kernels are launched, before it waits for them (the engine's commit
     /// bookkeeping and the tokens' output then run in the drafter's shadow); null clears it. The engine runs the hook
     /// itself after draft_begin when the session did not.

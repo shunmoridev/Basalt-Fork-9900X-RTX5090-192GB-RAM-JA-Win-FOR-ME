@@ -1053,7 +1053,7 @@ public:
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && ppl == nullptr && a >= e0) {
+        if (rt_.sfx && ppl == nullptr && a >= e0 && !rt_.session().keeps_inactive_draft_history()) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
@@ -1154,7 +1154,9 @@ private:
     }
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
-        const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
+        rt_.session().request_drafter_begin();
+        const auto& bias = logit_bias();
+        const basalt::model::Result r = rt_.session().set_logit_bias(bias.empty() ? nullptr : bias.data());
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
@@ -1199,6 +1201,8 @@ private:
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
+    void draft_keep_pick(int32_t pick, bool drafting) override { rt_.session().draft_keep_pick(pick, drafting); }
+    void request_drafter_end() override { rt_.session().request_drafter_end(); }
     Flow prompt_end() override {
         rt_.session().admissions_follow(runtime_.admit_hold);
         rt_.session().end_prompt();

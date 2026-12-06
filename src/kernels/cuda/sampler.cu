@@ -1874,6 +1874,23 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     return true;
 }
 
+namespace {
+
+__global__ void add_vocab_bias_kernel(float* logits, int width, const float* bias, const int32_t* map) {
+    const int column = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (column >= width) return;
+    const int id = map == nullptr ? column : map[column];
+    if (id >= 0) logits[(size_t) blockIdx.y * width + column] += bias[id];
+}
+
+}  // namespace
+
+void add_vocab_bias(float* logits, int rows, int width, const float* bias, const int32_t* map, void* stream) {
+    constexpr unsigned threads = 256;
+    add_vocab_bias_kernel<<<dim3((width + threads - 1) / threads, rows), threads, 0, (cudaStream_t) stream>>>(
+        logits, width, bias, map);
+}
+
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;

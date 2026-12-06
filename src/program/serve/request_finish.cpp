@@ -162,6 +162,7 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
+            sl.phase_temperature = phase_temperature;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
             sl.x = x;
@@ -224,6 +225,7 @@ Flow Request::complete() {
             }
         }
     }
+    if (!in_batch && yielded_at < 0) request_drafter_end();
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
             std::printf("ERR %s\n", runtime_.err.c_str());

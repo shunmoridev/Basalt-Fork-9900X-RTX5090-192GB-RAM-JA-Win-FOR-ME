@@ -347,6 +347,7 @@ public:
     std::string line{};
     // ---- the slots: the slots of the batch windows
     struct BSlot {
+        basalt::program::ThinkTemperature phase_temperature;
         bool active = false, stop = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position

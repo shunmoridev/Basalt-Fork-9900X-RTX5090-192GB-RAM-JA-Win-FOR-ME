@@ -7,7 +7,15 @@
 
 namespace basalt::models::qwen4exp {
 
+struct DualDraftOptions {
+    float promote = 2.35f;
+    float demote = 2.25f;
+    int probe_after = 24;
+};
+
 struct Options : CommonOptions {
+    DualDraftOptions dual;
+    bool ja_anti_cn = false;
     /// The forms the pack's weights are in, from its sections (qfn_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)

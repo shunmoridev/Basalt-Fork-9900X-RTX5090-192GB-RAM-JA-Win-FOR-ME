@@ -12,6 +12,7 @@
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/gpu_select.hpp"
+#include "basalt/program/think_temperature.hpp"
 
 namespace basalt::program {
 
@@ -35,6 +36,8 @@ struct CommonOptions {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    ThinkTemperatures think_temperatures;
+    std::vector<float> standing_logit_bias;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
     std::vector<std::string> native_shards;
     int pool_workers = 0;         ///< >0 = the user's worker count; otherwise the start-up pick

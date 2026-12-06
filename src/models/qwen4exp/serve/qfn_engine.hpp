@@ -504,8 +504,9 @@ private:
     int solo_b_ = -1;
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
-    basalt::model::Result solo_kept(int keep);
-    basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
+    basalt::model::Result solo_kept(QfnSession& session, int keep);
+    basalt::model::Result solo_draft(QfnSession& session, int32_t anchor, int64_t pos, int n);
+    bool dual_on() const { return df_on && mtp_on; }
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     basalt::model::Result solo_bias(const float* bias);

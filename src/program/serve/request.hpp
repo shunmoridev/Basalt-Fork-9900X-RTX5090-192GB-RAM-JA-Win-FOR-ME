@@ -58,6 +58,9 @@ protected:
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
+    const std::vector<float>& logit_bias() const {
+        return req_bias_present ? req_bias : runtime_.o.standing_logit_bias;
+    }
     std::string emb_path{};
     std::vector<int64_t> ids{};
     std::string pe{};
@@ -105,6 +108,7 @@ protected:
 
     // per-request sampling (greedy when temperature is absent)
     basalt::kernels::SamplerParams req_sp{};
+    basalt::program::ThinkTemperature phase_temperature;
     bool cancelled{};
     std::vector<int32_t> window{};
     std::vector<int32_t> outv{};
@@ -172,6 +176,8 @@ protected:
     virtual void slot_state_back(int) {}
     virtual bool slot_draft_keep(int) { return true; }
     virtual void slot_set_sampling(int) {}
+    virtual void draft_keep_pick(int32_t, bool) {}
+    virtual void request_drafter_end() {}
     virtual void slot_init(BSlot&) {}
     virtual bool slot_leave() { return true; }
     virtual void report_request(const DoneCounts&) {}
