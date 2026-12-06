@@ -468,6 +468,7 @@ int sessions(Context& context) {
     const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
+    if (df_on && mtp_on && !dflash2.enable_deferred_taps(err)) return fatal_start_error(err);
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  Loaded first, the cache is sized around the native

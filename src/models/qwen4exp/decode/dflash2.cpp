@@ -122,7 +122,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 }
 
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                                    uint64_t head_bytes) {
+                                    uint64_t head_bytes, bool deferred_taps) {
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
@@ -135,7 +135,8 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
     const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
-    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
+    const uint64_t deferred = deferred_taps ? (uint64_t) sessions * kDeferredTaps * c.targets.size() * N * sizeof(float) : 0;
+    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + deferred + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -500,6 +501,73 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         err = "dflash2: a commit outside the drafter's rows";
         return false;
     }
+    return commit_taps(lane, sess, lane_[lane].taps + (size_t) row0 * tap_ld(), n, pos, s, err);
+}
+
+bool Dflash2Drafter::enable_deferred_taps(std::string& err) {
+    deferred_taps_.resize(rings_.size());
+    bool ok = true;
+    for (DeferredTaps& taps : deferred_taps_)
+        taps.rows = static_cast<float*>(dev((size_t) kDeferredTaps * tap_ld() * sizeof(float), ok));
+    if (!ok) err = "dflash2: deferred tap storage does not fit";
+    return ok;
+}
+
+void Dflash2Drafter::trim_taps(int sess, int64_t pos) {
+    auto& taps = deferred_taps_[(size_t) sess];
+    taps.n = (int) std::clamp<int64_t>(pos - taps.start, 0, taps.n);
+}
+
+void Dflash2Drafter::reset_taps(int sess, int64_t pos) {
+    auto& taps = deferred_taps_[(size_t) sess];
+    taps.n = 0;
+    taps.first_committed = taps.end_committed = pos;
+}
+
+void Dflash2Drafter::note_committed(int sess, int64_t pos, int n) {
+    if (deferred_taps_.empty() || n == 0) return;
+    auto& taps = deferred_taps_[(size_t) sess];
+    if (pos < taps.first_committed || pos > taps.end_committed) taps.first_committed = pos;
+    taps.end_committed = pos + n;
+    taps.first_committed = std::max(taps.first_committed, taps.end_committed - c_.window);
+}
+
+int64_t Dflash2Drafter::first_context(int sess, int64_t pos) const {
+    if (deferred_taps_.empty()) return 0;
+    const auto& taps = deferred_taps_[(size_t) sess];
+    return taps.end_committed == pos ? taps.first_committed : pos;
+}
+
+bool Dflash2Drafter::flush_taps(int sess, cudaStream_t s, std::string& err, int lane) {
+    auto& taps = deferred_taps_[(size_t) sess];
+    if (taps.n == 0) return true;
+    // A prompt reads on its own lane, after the verifier's stream has copied the taps.
+    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) {
+        err = "dflash2: a deferred prompt commit failed";
+        return false;
+    }
+    if (!commit_taps(lane, sess, taps.rows, taps.n, taps.start, s, err)) return false;
+    taps.n = 0;
+    return true;
+}
+
+bool Dflash2Drafter::defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    auto& taps = deferred_taps_[(size_t) sess];
+    if (taps.start + taps.n != pos || taps.n + n > kDeferredTaps)
+        if (!flush_taps(sess, s, err)) return false;
+    if (n > kDeferredTaps) return commit(0, sess, row0, n, pos, s, err);
+    const size_t stride = (size_t) tap_ld();
+    if (cudaMemcpyAsync(taps.rows + taps.n * stride, lane_[0].taps + row0 * stride, n * stride * sizeof(float),
+                        cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+        err = "dflash2: deferring the kept taps failed";
+        return false;
+    }
+    if (taps.n == 0) taps.start = pos;
+    taps.n += n;
+    return true;
+}
+
+bool Dflash2Drafter::commit_taps(int lane, int sess, const float* taps, int n, int64_t pos, cudaStream_t s, std::string& err) {
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
@@ -510,7 +578,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
-    wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
+    wg::pack(taps, K, K, n, ln.act, s);
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
@@ -533,6 +601,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     }
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    note_committed(sess, pos, n);
     return true;
 }
 
@@ -585,6 +654,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         }
     }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    for (int i = 0; i < count; ++i) note_committed(sess[i], pos[i], n[i]);
     return true;
 }
 
@@ -647,7 +717,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.window = c_.window;
         gs.cap = cap_;
         gs.causal = c_.causal;
-        gs.min_pos = 0;
+        gs.min_pos = first_context(sess, pos);
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
         wg::pack(ao_, AQ, AQ, B, act_, s);
         {
@@ -798,7 +868,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             g.window = c_.window;
             g.cap = cap_;
             g.causal = c_.causal;
-            g.min_pos = 0;
+            g.min_pos = first_context(sess[i], pos[i]);
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
                                       c_.head_dim, false, cap_);

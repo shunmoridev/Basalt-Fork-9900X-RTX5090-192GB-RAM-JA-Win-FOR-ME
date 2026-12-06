@@ -64,7 +64,7 @@ public:
     /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
     /// copy for a Q8_0 head of `head_bytes`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes);
+                               uint64_t head_bytes, bool deferred_taps = false);
     /// Reads the section's weights to the current device and allocates `sessions` ring sets; `vocab`: the draft vocabulary
     /// (int32 ids), empty for none.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
@@ -88,6 +88,12 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Keep raw taps for a session currently drafting with MTP. Project them together before DFlash2 next reads them.
+    bool enable_deferred_taps(std::string& err);
+    bool defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    void reset_taps(int sess, int64_t pos);
+    void trim_taps(int sess, int64_t pos);
+    bool flush_taps(int sess, cudaStream_t s, std::string& err, int lane = 0);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -126,6 +132,17 @@ private:
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
+    static constexpr int kDeferredTaps = 64;
+    struct DeferredTaps {
+        float* rows = nullptr;
+        int64_t start = 0;
+        int n = 0;
+        int64_t first_committed = 0, end_committed = 0;
+    };
+    std::vector<DeferredTaps> deferred_taps_;
+    void note_committed(int sess, int64_t pos, int n);
+    int64_t first_context(int sess, int64_t pos) const;
+    bool commit_taps(int lane, int sess, const float* taps, int n, int64_t pos, cudaStream_t s, std::string& err);
     // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s,

@@ -159,7 +159,15 @@ Result QfnEngine::solo_kept(QfnSession& session, int keep) {
         session.dual_draft_next_ = false;
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    if (df_on) {
+        const int slot = session.slot();
+        const cudaStream_t stream = ver.stream();
+        const bool ok = dual_on() && !session.dual_.block()
+                            ? dflash2.defer_taps(slot, 0, keep, solo_pos_, stream, e)
+                            : (!dual_on() || dflash2.flush_taps(slot, stream, e)) &&
+                                  dflash2.commit(0, slot, 0, keep, solo_pos_, stream, e);
+        if (!ok) return {Status::Error, e};
+    }
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
