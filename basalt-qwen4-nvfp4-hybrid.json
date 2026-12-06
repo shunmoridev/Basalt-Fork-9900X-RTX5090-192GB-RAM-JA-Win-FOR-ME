@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "totals-file": "none"
+  },
+  "engine": {
+    "drafter": "dual",
+    "mtp-window": 2048,
+    "ple-io": "ram",
+    "kv": "int8",
+    "max-context": 131072,
+    "vision": "dynamic",
+    "expert-cache": "auto",
+    "vram-reserve-mib": 700,
+    "resident-experts": true,
+    "max-running": 1,
+    "ja-anti-cn": true,
+    "prompt-prewarm": true,
+    "conversation-cache-mib": 8192
+  },
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-NVFP4-Stage1-P5DF2-P5MTP-JA75K.basalt",
+      "alias": "qwen4-nvfp4-hybrid"
+    }
+  ]
+}

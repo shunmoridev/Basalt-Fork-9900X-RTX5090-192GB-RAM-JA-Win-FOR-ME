@@ -85,6 +85,10 @@ void usage() {
                  "  --top-k N --top-p F --temperature F\n"
                  "  --think-temp F --answer-temp F  Qwen4Exp serving phase temperatures for sampled requests\n"
                  "  --ja-anti-cn         penalize non-Japanese CJK vocabulary in Qwen4Exp serving\n"
+                 "  --workspace-suffix-dir PATH  --serve: index workspace text for greedy lookup drafts\n"
+                 "  --workspace-suffix-mb N      host index budget in MiB (default 32, max 16384)\n"
+                 "  --think-shadow-suffix        --serve: look up greedy answer drafts in committed reasoning\n"
+                 "  --prompt-prewarm            --serve: accept prefill-only requests for the prompt cache\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
 
                  "  --dump-routing PATH  write the routed expert ids and weights per layer per position\n"

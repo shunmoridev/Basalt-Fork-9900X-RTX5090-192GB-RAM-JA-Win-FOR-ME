@@ -74,6 +74,7 @@ Flow Request::parse() {
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "prewarm") prewarm = tok.substr(eq + 1) == "1";
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
@@ -206,6 +207,11 @@ Flow Request::parse() {
     if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
         const char* why = !pe.empty() ? pe.c_str() : (max_new >= 1 && ids_ok && ids.empty() ? "prompt is empty" : "max_new");
         std::printf("ERR bad request: %s\n", why);
+        return Flow::next;
+    }
+    if (prewarm && (!runtime_.o.prompt_prewarm || runtime_.o.prompt_cache == 0 || runtime_.o.batch > 1 ||
+                    geni || max_new != 1 || ids.size() < 2)) {
+        std::printf("ERR prewarm needs an enabled single-slot text prompt cache and at least two tokens\n");
         return Flow::next;
     }
     n = (int64_t) ids.size();

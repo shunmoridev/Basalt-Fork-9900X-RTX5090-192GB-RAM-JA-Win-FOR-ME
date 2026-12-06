@@ -480,7 +480,7 @@ int sessions(Context& context) {
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     std::unique_ptr<basalt::core::DeviceArena> standing_draft_bias;
-    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn)) {
+    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn || o.think_shadow_suffix)) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
         basalt::program::grammar::PackVocab pv;
@@ -493,9 +493,9 @@ int sessions(Context& context) {
                                                        std::string_view((const char*) tj.data(), tj.size()),
                                                        (size_t) n_vocab, ends, pv, gerr))
             return fatal_start_error("pack tokenizer: " + gerr);
-        if (o.think_temperatures.configured()) {
+        if (o.think_temperatures.configured() || o.think_shadow_suffix) {
             if (pv.think_open < 0 || pv.think_close < 0 || pv.think_open == pv.think_close)
-                return fatal_start_error("phase temperatures need thinking markers in the pack tokenizer");
+                return fatal_start_error("phase temperatures and thinking shadow need thinking markers in the pack tokenizer");
             o.think_temperatures.open = pv.think_open;
             o.think_temperatures.close = pv.think_close;
             basalt::log::info("basalt sampling", "think_open=%d think_close=%d", pv.think_open, pv.think_close);
