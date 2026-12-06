@@ -6,6 +6,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include "qfn_read.hpp"
+#include <fstream>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -128,6 +130,17 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
+    }
+    if (!o.diag_dump.empty()) {
+        if (multi_gpu || !native_head.i8()) return {Status::Error, "prehead dump: requires a single GPU and head_i8"};
+        if (!dump_prehead(o.diag_dump, ver.prehead_rows(), ver.stream(), r.tokens, r.pos, r.n_tokens, g.n_embd, true, e))
+            return {Status::Error, e};
+        std::vector<float> logits((size_t) n_vocab);
+        if (!ver.copy_logits(r.n_tokens - 1, logits.data())) return {Status::Error, "prehead dump: could not read logits"};
+        std::ofstream out(o.diag_dump + "/prehead-logits.f32", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        out.close();
+        if (!out) return {Status::Error, "prehead dump: could not write verifier logits"};
     }
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;

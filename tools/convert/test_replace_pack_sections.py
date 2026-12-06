@@ -1,7 +1,10 @@
 import io
+import json
+import struct
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +12,7 @@ import numpy as np
 from model_sections import mtp_blob, q2_0, q8_0, q8_0_values
 from model_file import ModelFile, ModelWriter, temporary_section
 from replace_mtp_sections import expert_section
-from replace_pack_sections import replace_pack
+from replace_pack_sections import main, replace_pack
 from verify_pack import verify
 
 
@@ -53,6 +56,34 @@ class ReplaceSections(unittest.TestCase):
         self.assertEqual(list(self.directory.glob("*.partial")), [])
         with redirect_stdout(io.StringIO()):
             self.assertFalse(verify(str(self.source), workers=2))
+
+    def test_replace_head_i8_cli_checks_layout_and_changes_only_the_head(self):
+        source = self.directory / "with-head.basalt"
+        meta = {"head_i8": {"section": "head_i8", "in": 16, "out": 4, "bytes": 80,
+                            "align": 16, "scales_offset": 64, "scale": "fp32"}}
+        writer = ModelWriter(str(source))
+        writer.add_bytes("meta", json.dumps(meta).encode())
+        writer.add_bytes("head_i8", b"\x00" * 80)
+        writer.add_bytes("dflash2", b"stock")
+        writer.close()
+        before = source.read_bytes()
+        with self.assertRaisesRegex(ValueError, "80 bytes"):
+            replace_pack(source, self.output, {}, head_i8=self.replacement)
+        self.replacement.write_bytes(b"\x7f" * 64 + struct.pack("<4f", -1, 1, 1, 1))
+        with self.assertRaisesRegex(ValueError, "invalid row scales"):
+            replace_pack(source, self.output, {}, head_i8=self.replacement)
+        self.assertFalse(self.output.exists())
+        self.replacement.write_bytes(b"\x7f" * 64 + struct.pack("<4f", 1, 1, 1, 1))
+        with patch("sys.argv", ["replace_pack_sections.py", str(source), str(self.output),
+                                "--replace-head-i8", str(self.replacement)]), redirect_stdout(io.StringIO()):
+            main()
+        after = ModelFile(str(self.output))
+        self.assertEqual(after.read("head_i8"), self.replacement.read_bytes())
+        self.assertEqual(after.read("meta"), ModelFile(str(source)).read("meta"))
+        self.assertEqual(after.read("dflash2"), b"stock")
+        self.assertEqual(source.read_bytes(), before)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(verify(str(self.output), workers=2))
 
     def test_temporary_section_can_be_reopened(self):
         with temporary_section(directory=self.directory) as section:

@@ -6,6 +6,10 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+// Diagnostic records: [position, rows, width, verifier] as int64, then token IDs and FP32 head inputs.
+bool dump_prehead(const std::string& dir, const float* device, cudaStream_t stream,
+                  const int32_t* ids, int64_t pos, int64_t rows, int64_t width, bool verifier, std::string& err);
+
 class QfnRead {
 public:
     using PfPart = QfnEngine::PfPart;
@@ -24,6 +28,7 @@ public:
     friend class QfnEngine;
 
 private:
+    bool dump_prefill_head(const float* residual, int64_t rows, int64_t pos, std::string& err) const;
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
