@@ -33,15 +33,35 @@ struct Device {
     ~Device() { cudaFree(p); }
 };
 
+template <class Launch>
+double call_us(const Launch& launch) {
+    cudaEvent_t start, stop;
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&stop));
+    check(cudaEventRecord(start));
+    constexpr int runs = 20;
+    for (int i = 0; i < runs; ++i) launch();
+    check(cudaEventRecord(stop));
+    check(cudaEventSynchronize(stop));
+    float ms = 0;
+    check(cudaEventElapsedTime(&ms, start, stop));
+    check(cudaEventDestroy(start));
+    check(cudaEventDestroy(stop));
+    return ms * 1000.0 / runs;
+}
+
 bool check_add(const std::vector<float>& bias, const std::vector<int32_t>& ids, int rows, std::mt19937& rng) {
     const int width = (int) ids.size();
     std::vector<float> input((size_t) rows * width), got(input.size());
     for (float& x : input) x = (float) (int(rng() % 4096) - 2048) / 32.0f;
     Device<float> dev(input), db(bias);
     Device<int32_t> dm(ids);
-    for (const int32_t* map : {static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(dm.p)}) {
+    const auto valid = std::count_if(ids.begin(), ids.end(), [](int id) { return id >= 0; });
+    for (bool mapped : {false, true, true, false}) {
+        const int32_t* map = mapped ? dm.p : nullptr;
+        const auto launch = [&] { add_vocab_bias(dev.p, rows, width, db.p, map, nullptr); };
         check(cudaMemcpy(dev.p, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
-        add_vocab_bias(dev.p, rows, width, db.p, map, nullptr);
+        launch();
         check(cudaMemcpy(got.data(), dev.p, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
         for (size_t i = 0; i < got.size(); ++i) {
             const int column = (int) (i % width);
@@ -49,8 +69,12 @@ bool check_add(const std::vector<float>& bias, const std::vector<int32_t>& ids, 
             const double cpu = (double) input[i] + (id < 0 ? 0.0 : (double) bias[(size_t) id]);
             if (got[i] != (float) cpu) return false;
         }
+        const double us = call_us(launch);
+        const size_t bytes = rows * ((mapped ? valid : width) * (3 * sizeof(float)) +
+                                      (mapped ? width * sizeof(int32_t) : 0));
+        std::printf("add_vocab_bias %d x %d mapped=%d: %.1f us, %.1f GB/s, max absolute and relative error 0\n",
+                    rows, width, mapped, us, bytes / (us * 1000));
     }
-    std::printf("add_vocab_bias %d x %d max absolute and relative error 0\n", rows, width);
     return true;
 }
 
@@ -86,7 +110,7 @@ bool check_head(int n_real, int width, int rows, std::mt19937& rng) {
     Device<int32_t> dm(map);
     Device<uint8_t> scratch(head_topk::scratch_bytes(width, rows));
     std::vector<float> scores((size_t) rows * stride);
-    for (bool guarded : {false, true}) {
+    for (bool guarded : {false, true, true, false}) {
         const auto score = [&](int id) { return ref[(size_t) id] + (guarded ? bias[(size_t) id] : 0.0f); };
         std::partial_sort(rank.begin(), rank.begin() + head_topk::kTop, rank.end(), [&](int a, int b) {
             const double sa = score(a), sb = score(b);
@@ -105,20 +129,9 @@ bool check_head(int n_real, int width, int rows, std::mt19937& rng) {
                 if (id != rank[(size_t) i] || row[3 + 2 * i] != (float) score(id)) return false;
             }
         }
-        cudaEvent_t start, stop;
-        check(cudaEventCreate(&start));
-        check(cudaEventCreate(&stop));
-        check(cudaEventRecord(start));
-        constexpr int runs = 20;
-        for (int i = 0; i < runs; ++i) launch();
-        check(cudaEventRecord(stop));
-        check(cudaEventSynchronize(stop));
-        float ms = 0;
-        check(cudaEventElapsedTime(&ms, start, stop));
-        check(cudaEventDestroy(start));
-        check(cudaEventDestroy(stop));
+        const double us = call_us(launch);
         std::printf("head_topk %d rows %d vocabulary bias=%d: %.1f us, %.1f GB/s, max absolute and relative error 0\n",
-                    rows, n_real, guarded, ms * 1000 / runs, (double) n_real * hidden * runs / (ms * 1e6));
+                    rows, n_real, guarded, us, (double) n_real * hidden / (us * 1000));
     }
     return true;
 }
