@@ -8,7 +8,8 @@ Press Ctrl+C in the server console to stop the engine.
 The launcher uses `build\tuned\bin\basalt.exe`, the image sidecar beside
 it, and `U:\AI\Transformers\Scripts\python.exe`. If CMake places the
 executables in the checkout's `bin` directory, copy them into
-`build\tuned\bin` after building. Install the server dependencies into
+`build\tuned\bin` after building. The launcher passes the checkout's
+Qwen4 expert profile to the relocated engine. Install the server dependencies into
 the interpreter or into `build\qwen4-python`. Engine logs and model
 metadata go under `build\qwen4-runtime`.
 
