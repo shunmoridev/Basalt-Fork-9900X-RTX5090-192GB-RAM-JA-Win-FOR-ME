@@ -6,7 +6,7 @@
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
         [--dense-q6k] [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
+    python3 tools/convert/convert.py --verify PACK.basalt [--gguf MODEL-00001-of-0000N.gguf]
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
@@ -32,7 +32,7 @@ Inputs
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
                      to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
                      E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
-  --verify PACK      read PACK back against its source --gguf: every section's SHA-256, and every source tensor's
+  --verify PACK      check every section's SHA-256 and the pack layout. With --gguf, also check every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
   --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
@@ -151,6 +151,7 @@ import struct
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -328,6 +329,11 @@ def splice_head_i8(a) -> None:
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
     rounded once from DIR's BF16 lm_head), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
     drafter's BF16 tensors). Every other section is copied byte for byte; BASE is never touched."""
+    with ExitStack() as scratch:
+        _splice_head_i8(a, scratch)
+
+
+def _splice_head_i8(a, scratch: ExitStack) -> None:
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
@@ -365,10 +371,7 @@ def splice_head_i8(a) -> None:
             else int(kv.get("qwen4exp.vocab_size", 0))
         drafter = DF.dflash2_record(dsrc, json.loads(dcfg.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
                                     int(kv["qwen4exp.block_count"]))
-        dtmp = tempfile.NamedTemporaryFile(dir=out.parent, prefix=".dflash2-", suffix=".bin")
-        DF.write_section(dsrc, drafter["tensors"], dtmp)
-        dtmp.flush()
-        drafter["bytes"] = dtmp.tell()
+        dtmp = scratch.enter_context(DF.staged_section(dsrc, drafter, directory=out.parent))
         meta["dflash2"] = drafter
     partial, w = S.stage_pack(out)
     job = Job(w)
@@ -384,7 +387,7 @@ def splice_head_i8(a) -> None:
                 if w.entries[-1][3] != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             if drafter is not None:
-                job.file("dflash2", Path(dtmp.name), 0, drafter["bytes"])
+                job.file("dflash2", dtmp, 0, drafter["bytes"])
             if hd is not None:
                 job.chunks(hd.SECTION, hd.chunks(pool), hd.total)
             if hc is not None:
@@ -1519,7 +1522,7 @@ def main():
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
-    ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+    ap.add_argument("--verify", metavar="PACK.basalt", help="verify all section hashes; with --gguf, also compare source tensors")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
@@ -1666,12 +1669,12 @@ def main():
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify:
-        if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
-            ap.error("--verify takes --gguf and nothing else")
+        if a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
+            ap.error("--verify accepts optional --gguf source shards")
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers)
-        except S.ConvertError as e:
+        except (S.ConvertError, OSError, ValueError, KeyError) as e:
             die(str(e))
         sys.exit(0 if ok else 1)
     if not a.out:

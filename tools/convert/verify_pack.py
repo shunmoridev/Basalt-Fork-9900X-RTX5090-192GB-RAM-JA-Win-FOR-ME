@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
+from model_file import HEADER_BYTES, SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
 import arch as A  # noqa: E402
 
 CHUNK = 64 << 20
@@ -65,7 +65,39 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+def verify_sections(m: ModelFile, workers: int, bad) -> None:
+    print("sections:")
+    with ThreadPoolExecutor(workers) as ex:
+        sums = dict(zip(m.names(), ex.map(m.verify, m.names())))
+    end = HEADER_BYTES
+    for name, (off, size, _) in sorted(m.sections.items(), key=lambda item: item[1][:2]):
+        print(f"  {name:<24} {off:>16} {size:>16}  {'sha256 ok' if sums[name] else 'sha256 MISMATCH'}")
+        if not sums[name]:
+            bad(f"section {name}: checksum differs")
+        if off % SECTION_ALIGN or off < end:
+            bad(f"section {name}: misaligned or overlaps the header or a section")
+        end = max(end, off + size)
+
+
+def verify(pack: str, first_gguf=None, workers: int = 16) -> bool:
+    if not first_gguf:
+        t0 = time.time()
+        m = ModelFile(pack)
+        problems = []
+
+        def bad(msg):
+            problems.append(msg)
+            print("  FAIL", msg, flush=True)
+
+        print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes")
+        if Path(pack).stat().st_size != m.file_bytes:
+            bad("file size differs from the header")
+        if not isinstance(json.loads(m.read("meta")), dict):
+            bad("meta is not a JSON object")
+        verify_sections(m, workers, bad)
+        print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
+        return not problems
+
     if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
@@ -101,16 +133,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     file_map = np.memmap(pack, dtype=np.uint8, mode="r")
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
-    # sections: alignment and checksums
-    print("sections:")
-    with ThreadPoolExecutor(8) as ex:
-        sums = dict(zip(m.names(), ex.map(m.verify, m.names())))
-    for name in m.names():
-        off, size = m.section(name)
-        ok = sums[name] and off % SECTION_ALIGN == 0
-        print(f"  {name:<24} {off:>16} {size:>16}  {'sha256 ok' if sums[name] else 'sha256 MISMATCH'}")
-        if not ok:
-            bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
+    verify_sections(m, 8, bad)
 
     def section_view(name):
         off, size = m.section(name)

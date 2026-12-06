@@ -17,6 +17,9 @@ from __future__ import annotations
 import hashlib
 import os
 import struct
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 MAGIC = b"BASALTMF"
 VERSION = 2
@@ -28,6 +31,13 @@ HEADER = struct.Struct("<8sIIQ40s")           # 64 bytes
 ENTRY = struct.Struct("<64sQQ32s16s")         # 128 bytes
 MAX_SECTIONS = (HEADER_BYTES - HEADER.size) // ENTRY.size
 COPY_CHUNK = 64 << 20
+
+
+@contextmanager
+def temporary_section(*, directory=None):
+    """A scratch path that can be closed and reopened on Windows before cleanup."""
+    with TemporaryDirectory(dir=directory, prefix="basalt-section-") as scratch:
+        yield Path(scratch) / "section.bin"
 
 
 def _align(n: int) -> int:
@@ -279,6 +289,8 @@ class ModelFile:
         self.path = path
         with open(path, "rb") as f:
             head = f.read(HEADER_BYTES)
+        if len(head) < HEADER.size:
+            raise ValueError(f"{path}: truncated .basalt header")
         magic, version, n, file_bytes, _ = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
@@ -286,12 +298,18 @@ class ModelFile:
             hint = f"; upgrade it with {MIGRATION}" if version < VERSION else ""
             raise ValueError(f"{path}: .basalt version {version}, this build reads version {VERSION}{hint}")
         self.version = version
+        self.file_bytes = file_bytes
+        if n > MAX_SECTIONS or HEADER.size + n * ENTRY.size > len(head):
+            raise ValueError(f"{path}: invalid section table size")
         if os.path.getsize(path) < file_bytes:
             raise ValueError(f"{path}: truncated ({os.path.getsize(path)} of {file_bytes} bytes)")
         self.sections: dict[str, tuple[int, int, bytes]] = {}
         for i in range(n):
             name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
-            self.sections[name.rstrip(b"\0").decode()] = (off, size, digest)
+            key = name.rstrip(b"\0").decode()
+            if not key or key in self.sections or off + size > file_bytes:
+                raise ValueError(f"{path}: invalid entry for section {key!r}")
+            self.sections[key] = (off, size, digest)
 
     def names(self) -> list[str]:
         return list(self.sections)
