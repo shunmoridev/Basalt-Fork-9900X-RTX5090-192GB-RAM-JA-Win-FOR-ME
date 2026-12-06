@@ -56,7 +56,7 @@ class TestCommunityCalibrate(unittest.TestCase):
 
             run_rel = "docs/community/runs/hy4-flash/0123456789ab.json"
             (repo / run_rel).parent.mkdir(parents=True)
-            (repo / run_rel).write_text('{"ok": 1}\n', encoding="utf-8")
+            (repo / run_rel).write_bytes(b'{"ok": 1}\n')
             subprocess.run(["git", "add", run_rel], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "add run"], cwd=repo, check=True)
             sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
