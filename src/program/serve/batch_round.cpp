@@ -62,6 +62,7 @@ struct SlotWin {
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    w.suffix_origin = basalt::spec::SuffixOrigin::none;
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         const int prompt_limit = cap_prompt ? std::min(s.max_window(), limit) : s.max_window();
