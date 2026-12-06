@@ -18,6 +18,7 @@
     "max-running": 1,
     "ja-anti-cn": true,
     "prompt-prewarm": true,
+    "fit-max-tokens": true,
     "conversation-cache-mib": 8192
   },
   "models": [
