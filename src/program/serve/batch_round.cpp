@@ -30,6 +30,7 @@ static bool draft_cost_on() {
 struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+    basalt::spec::SuffixOrigin suffix_origin = basalt::spec::SuffixOrigin::none;
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
@@ -92,8 +93,13 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt) {
     w.n_neural = 0;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int k = sl.sfx->propose(most - 1, sl.sbuf);
+        int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
+        const auto& sample = slot_sampling[(size_t) b];
+        const auto origin = (sample.greedy && !sl.phase_temperature.active() && (workspace_suffix || sl.shadow))
+            ? basalt::spec::offer_suffix(workspace_suffix.get(), sl.shadow ? &*sl.shadow : nullptr,
+                                         sl.sfx->history(), most - 1, sl.sbuf, k, w.match)
+            : basalt::spec::SuffixOrigin::none;
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
@@ -101,6 +107,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt) {
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
+                w.suffix_origin = origin;
             }
         }
     }
@@ -298,12 +305,15 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         sl.x = y;
         sl.phase_temperature.commit(y);
         if (sl.sfx) sl.sfx->append(y);
+        if (sl.shadow) sl.shadow->emit(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
+    sl.suffix_hits.workspace += w.suffix_origin == basalt::spec::SuffixOrigin::workspace;
+    sl.suffix_hits.shadow += w.suffix_origin == basalt::spec::SuffixOrigin::shadow;
     w.kept = emitted;
     if (w.kept == 0) {
         // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
@@ -475,6 +485,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
+    if (workspace_suffix || sl.shadow)
+        basalt::log::info("basalt suffix", "slot=%d workspace_hits=%d shadow_hits=%d",
+                          b, sl.suffix_hits.workspace, sl.suffix_hits.shadow);
+    sl.shadow.reset();
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();

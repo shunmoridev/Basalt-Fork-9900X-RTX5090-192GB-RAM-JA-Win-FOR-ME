@@ -2,6 +2,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
+
+#include <filesystem>
+#include <fstream>
 #include "basalt_git.h"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
@@ -208,6 +211,59 @@ bool Runtime::try_next_line(std::string& out) {
     return true;
 }
 
+int Runtime::init_text_features() {
+    if (o.workspace_suffix_dir.empty() || o.workspace_suffix_mib == 0 || o.suffix_draft == 0) return 0;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = fs::u8path(o.workspace_suffix_dir);
+    fs::recursive_directory_iterator entry(root, fs::directory_options::skip_permission_denied, ec), end;
+    if (ec || !fs::is_directory(root, ec) || !text_tokenizer_note.empty()) {
+        basalt::log::error("basalt suffix", "workspace index needs a readable directory and the pack tokenizer");
+        return 2;
+    }
+    workspace_suffix = std::make_unique<basalt::spec::SuffixSource>(size_t(o.workspace_suffix_mib) << 20);
+    const std::array<std::string_view, 25> text_types{
+        ".bat", ".c", ".cc", ".cmake", ".cpp", ".cu", ".cuh", ".go", ".h", ".hpp", ".html", ".java",
+        ".js", ".json", ".md", ".ps1", ".py", ".rs", ".sh", ".toml", ".ts", ".tsx", ".txt", ".yaml", ".yml"};
+    constexpr size_t max_file = 1u << 20;
+    size_t files = 0;
+    bool room = true;
+    std::vector<int32_t> tokens;
+    std::string error;
+    for (; entry != end && room; entry.increment(ec)) {
+        const auto& path = entry->path();
+        const auto name = path.filename().u8string();
+        const auto type = entry->symlink_status(ec).type();
+        if (ec) continue;
+        if (type == fs::file_type::directory) {
+            if (name.starts_with(u8".") || name == u8"build" || name.starts_with(u8"build-") ||
+                name == u8"node_modules" || name == u8"__pycache__" || name == u8"vendor")
+                entry.disable_recursion_pending();
+            continue;
+        }
+        if (type != fs::file_type::regular || name.starts_with(u8".")) continue;
+        const auto ext = path.extension().string();
+        if (std::find(text_types.begin(), text_types.end(), ext) == text_types.end()) continue;
+        const auto size = entry->file_size(ec);
+        if (ec || size == 0 || size > max_file) continue;
+        std::ifstream f(path, std::ios::binary);
+        std::string source(size_t(size), '\0');
+        if (!f.read(source.data(), std::streamsize(size)) || source.find('\0') != std::string::npos) continue;
+        // Tokenize checked-out Windows text as it is usually emitted in an API reply.
+        std::erase(source, '\r');
+        if (!text_tokenizer.encode(source, false, {{0, source.size()}}, {}, tokens, error)) continue;
+        for (int32_t id : tokens) {
+            room = workspace_suffix->append(id);
+            if (!room) break;
+        }
+        if (room) room = workspace_suffix->append(-1);
+        ++files;
+    }
+    basalt::log::info("basalt suffix", "workspace files=%zu tokens=%zu index_bytes=%zu capped=%d",
+                      files, workspace_suffix->tokens(), workspace_suffix->bytes(), !room);
+    return 0;
+}
+
 int Runtime::init_protocol() {
 
     text_tokenizer_note = "this pack has no tokenizer tables this engine can read";
@@ -239,6 +295,7 @@ int Runtime::init_protocol() {
         }
     }
 
+    if (const int code = init_text_features()) return code;
     gent_seq = 0;
     stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running

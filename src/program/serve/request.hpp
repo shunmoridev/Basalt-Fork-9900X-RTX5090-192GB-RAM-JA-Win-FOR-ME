@@ -16,6 +16,7 @@ protected:
     using BSlot = Runtime::BSlot;
     using SlotHeld = Runtime::SlotHeld;
     bool geni{};
+    bool prewarm{};
     char* endp{};
     long long max_new{};
     float req_temperature{};

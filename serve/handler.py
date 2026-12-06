@@ -332,6 +332,9 @@ def make_handler(target: Service | Router):
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
+            if self.svc.prewarm is not None and getattr(self, "warm_reservation", None) is None:
+                self.warm_reservation = self.svc.prewarm
+                self.warm_reservation.reserve()
             prefix = ""
             if live is not None and not live.session and self.svc in router.pools:
                 if messages is None:
@@ -650,10 +653,26 @@ def make_handler(target: Service | Router):
                     self._end_request()
                 return
             try:
-                body_limit = CONTROL_BODY_MAX if own_what is not None else None
+                warming = path in ("/v1/basalt/prewarm", "/v1/strata/prewarm")
+                body_limit = (2 << 20) if warming else CONTROL_BODY_MAX if own_what is not None else None
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if warming:
+                    target = router.shown() if req.get("model") is None else router.service_for(req["model"])
+                    if target is None or target.prewarm is None:
+                        return self._json(404, {"error": {"message": "prompt prewarm is disabled or the model is unknown"}})
+                    job_id = req.get("job_id")
+                    if job_id is not None:
+                        if not isinstance(job_id, str):
+                            raise ValueError("job_id: a string")
+                        result = target.prewarm.status(job_id)
+                        if result is None:
+                            return self._json(404, {"error": {"message": "prewarm job not found"}})
+                        return self._json(200, result)
+                    from serve.prewarm import prepare_branches
+                    result = target.prewarm.submit(prepare_branches(req, target.dialect))
+                    return self._json(202 if result["status"] == "queued" else 200, result)
                 if path in ("/sleep", "/wake"):
                     if req:
                         raise ValueError("send an empty JSON object")
@@ -856,6 +875,10 @@ def make_handler(target: Service | Router):
             if self.turn is not None:
                 router.leave(self.turn)
                 self.turn = None
+            reservation = getattr(self, "warm_reservation", None)
+            if reservation is not None:
+                reservation.release()
+                self.warm_reservation = None
             if self.watch_done is not None:
                 self.watch_done.set()
             if self.live is not None:

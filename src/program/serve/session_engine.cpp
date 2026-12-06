@@ -145,6 +145,7 @@ public:
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        if (o.prompt_prewarm && o.prompt_cache > 0 && o.batch <= 1) std::printf("INFO prompt_prewarm=1\n");
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
@@ -895,6 +896,19 @@ public:
         sbuf_.assign((size_t) max_window(), 0);
         if (rt_.sfx && (!in_slot || solo_req))
             rt_.sfx->sync(ids32.data(), ids32.size());
+        if (rt_.lookup_on() && runtime_.o.think_shadow_suffix && req_temperature == 0.0f && ppl == nullptr) {
+            const int32_t open = runtime_.o.think_temperatures.open;
+            const int32_t close = runtime_.o.think_temperatures.close;
+            const size_t prompt = ids32.size() - size_t(reply_drawn());
+            bool thinking = false;
+            for (size_t i = prompt; i > 0; --i) {
+                const int32_t id = ids32[i - 1];
+                if (id == open) thinking = true;
+                if (thinking || id == close || id == runtime_.o.turn_token) break;
+            }
+            shadow_.emplace(open, close, thinking);
+            for (size_t i = prompt; i < ids32.size(); ++i) shadow_->emit(ids32[i]);
+        }
     }
     void decode_stats_begin() {
         // the request begins: the baseline its expert counts are read against
@@ -925,8 +939,12 @@ public:
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
-        const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+        int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
+        auto origin = basalt::spec::SuffixOrigin::none;
+        if (req_temperature == 0.0f && (rt_.workspace_suffix || shadow_))
+            origin = basalt::spec::offer_suffix(rt_.workspace_suffix.get(), shadow_ ? &*shadow_ : nullptr,
+                                               rt_.sfx->history(), most - 1, sbuf_.data(), k, sfx_match);
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
@@ -935,6 +953,8 @@ public:
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
+            suffix_hits_.workspace += origin == basalt::spec::SuffixOrigin::workspace;
+            suffix_hits_.shadow += origin == basalt::spec::SuffixOrigin::shadow;
         }
     }
     void fill_drafts(int T, bool from_sfx) {
@@ -1044,6 +1064,7 @@ public:
     }
     void on_token(int32_t tok) {
         if (rt_.sfx) rt_.sfx->append(tok);
+        if (shadow_) shadow_->emit(tok);
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
@@ -1176,6 +1197,8 @@ private:
                                                                    (size_t) runtime_.o.max_context + 4096);
         sl.sfx->sync(runtime_.live.data(), runtime_.live.size());
         sl.sfx->append(x);
+        sl.shadow = std::move(shadow_);
+        sl.suffix_hits = suffix_hits_;
     }
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();
@@ -1219,7 +1242,12 @@ private:
         dc.file_blobs = c.files - counts0_.files;
         return dc;
     }
-    void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
+    void report_request(const DoneCounts& dc) override {
+        report_expert_counts(dc);
+        if (rt_.workspace_suffix || shadow_)
+            basalt::log::info("basalt suffix", "workspace_hits=%d shadow_hits=%d",
+                              suffix_hits_.workspace, suffix_hits_.shadow);
+    }
 
     void progress_line(const char* tag, int64_t at_pos) {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
@@ -1235,9 +1263,11 @@ private:
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
+    std::optional<basalt::spec::ThinkShadow> shadow_;
+    basalt::spec::SuffixHits suffix_hits_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;
-    basalt::model::ModelSession::ExpertCounts counts0_;
+    basalt::model::ModelSession::ExpertCounts counts0_{};
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;

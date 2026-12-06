@@ -29,6 +29,7 @@
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
+#include "basalt/spec/suffix_source.hpp"
 
 #include <cuda_runtime.h>
 
@@ -103,6 +104,7 @@ public:
     int announce();
     // ---- start and end
     virtual int init_before_input() = 0;
+    int init_text_features();
     virtual int init_after_input() = 0;
     virtual void after_input_start() {}
     virtual void print_info() = 0;   // the INFO line
@@ -297,6 +299,7 @@ public:
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
     basalt::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
+    std::unique_ptr<basalt::spec::SuffixSource> workspace_suffix;
     /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.
     std::string_view token_bytes(int32_t id) const {
         return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size() ||
@@ -385,6 +388,8 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        std::optional<basalt::spec::ThinkShadow> shadow;
+        basalt::spec::SuffixHits suffix_hits;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
