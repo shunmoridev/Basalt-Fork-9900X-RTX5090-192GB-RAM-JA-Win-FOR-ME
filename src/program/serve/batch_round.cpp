@@ -58,12 +58,13 @@ struct SlotWin {
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
-void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+void Runtime::slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        const int prompt_limit = cap_prompt ? std::min(s.max_window(), limit) : s.max_window();
+        w.T = (int) std::min<int64_t>(prompt_limit, (int64_t) sl.pend.size());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -699,7 +700,8 @@ bool Runtime::batch_round() {
         return false;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident,
+                                  bool single_row = false) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -709,6 +711,14 @@ bool Runtime::batch_round() {
         wins.resize(slots_in.size());
         rows.resize(slots_in.size());
         confident = false;
+        if (single_row) {
+            per_slot_cap = 1;
+            for (int i = 0; i < n_local; ++i) {
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], 1, /*cap_prompt=*/true);
+                rows[(size_t) i] = 1;
+            }
+            return;
+        }
         const BSlot& s0 = bs[(size_t) slots_in[0]];
         if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
@@ -1022,13 +1032,19 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    // Some opt-in samplers need the draft-off window shape when requests share a verifier.
+    const bool exact_sampled_batch = n_act > 1 && !slot_session(act[0]).batch_sampled_drafts() &&
+        std::any_of(act.begin(), act.end(), [&](int b) {
+            const auto& sp = slot_sampling[(size_t) b];
+            return bs[(size_t) b].phase_temperature.active() || (!sp.greedy && sp.temperature > 0.0f);
+        });
+    const bool spec = !exact_sampled_batch && (!measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act));
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, exact_sampled_batch);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {

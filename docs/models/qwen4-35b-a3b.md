@@ -99,6 +99,10 @@ temperature, and the tokens after it use the incoming temperature. A greedy requ
 `--ja-anti-cn` penalizes tokens containing CJK ideographs outside CP932, with exceptions for Japanese kanji. It applies
 the same standing penalty to the verifier and both draft heads when serving on one GPU.
 
+With Hybrid drafting, phase temperatures or the Japanese guard enabled, a shared verifier round containing a sampled
+request uses one target row per slot. This keeps the sampled round on the draft-off verification shape. An unshared
+slot and rounds with only greedy requests continue to use the selected drafter.
+
 ## Speed
 
 Decode windows run the routed experts with 16-bit activations; prompt reads of 1,024 tokens or more run them as FP4 products.

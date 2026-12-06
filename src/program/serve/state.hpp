@@ -444,7 +444,7 @@ public:
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
-    void slot_window_begin(int b, SlotWin& w, int limit);
+    void slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt = false);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
