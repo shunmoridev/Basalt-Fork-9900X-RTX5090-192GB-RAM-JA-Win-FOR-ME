@@ -33,11 +33,8 @@ public:
 
     int prefix(const int32_t* tokens, int n) const {
         if (!active_) return n;
-        const float outgoing = temperature();
-        bool thinking = thinking_;
         for (int i = 0; i < n; ++i) {
-            thinking = phase_after(tokens[i], thinking);
-            if (temperature(thinking) != outgoing) return i + 1;
+            if (phase_after(tokens[i], thinking_) != thinking_) return i + 1;
         }
         return n;
     }

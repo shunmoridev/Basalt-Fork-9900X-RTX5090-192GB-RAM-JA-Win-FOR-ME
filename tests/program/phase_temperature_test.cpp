@@ -24,5 +24,7 @@ int main() {
     if (greedy.active() || greedy.prefix(picks, 5) != 5) return 5;
     const ThinkTemperature single({0.9f, -1.0f, open, close}, 0.8f, continued);
     if (single.temperature() != 0.8f || single.prefix(picks, 5) != 4) return 6;
+    const ThinkTemperature equal({0.9f, 0.9f, open, close}, 0.8f, prompt);
+    if (equal.temperature() != 0.9f || equal.prefix(picks, 5) != 2) return 7;
     std::puts("phase temperatures preserve the boundary pick and discard its speculative tail");
 }
