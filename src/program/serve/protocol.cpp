@@ -222,9 +222,10 @@ int Runtime::init_text_features() {
         return 2;
     }
     workspace_suffix = std::make_unique<basalt::spec::SuffixSource>(size_t(o.workspace_suffix_mib) << 20);
-    const std::array<std::string_view, 25> text_types{
-        ".bat", ".c", ".cc", ".cmake", ".cpp", ".cu", ".cuh", ".go", ".h", ".hpp", ".html", ".java",
-        ".js", ".json", ".md", ".ps1", ".py", ".rs", ".sh", ".toml", ".ts", ".tsx", ".txt", ".yaml", ".yml"};
+    const std::array<std::u8string_view, 25> text_types{
+        u8".bat", u8".c", u8".cc", u8".cmake", u8".cpp", u8".cu", u8".cuh", u8".go", u8".h", u8".hpp",
+        u8".html", u8".java", u8".js", u8".json", u8".md", u8".ps1", u8".py", u8".rs", u8".sh",
+        u8".toml", u8".ts", u8".tsx", u8".txt", u8".yaml", u8".yml"};
     constexpr size_t max_file = 1u << 20;
     size_t files = 0;
     bool room = true;
@@ -242,7 +243,7 @@ int Runtime::init_text_features() {
             continue;
         }
         if (type != fs::file_type::regular || name.starts_with(u8".")) continue;
-        const auto ext = path.extension().string();
+        const auto ext = path.extension().u8string();
         if (std::find(text_types.begin(), text_types.end(), ext) == text_types.end()) continue;
         const auto size = entry->file_size(ec);
         if (ec || size == 0 || size > max_file) continue;

@@ -76,7 +76,7 @@ Flow Request::complete() {
             }
         }
     }
-    const DoneCounts dc = done_counts();
+    const DoneCounts dc = prewarm ? DoneCounts{} : done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way
     fresh = n - resume - (prewarm ? 1 : 0);
