@@ -42,6 +42,12 @@ public:
     }
     bool keeps_inactive_draft_history() const override { return e_.dual_on(); }
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    bool semi_lossy_drafts() const override { return e_.df_on && !e_.dual_on(); }
+    bool draft_control_token(int32_t id) const override { return id >= e_.o.relax_special_from; }
+    int stale_draft_rows() const override;
+    basalt::model::Result draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf, int& n) override;
+    basalt::model::Result draft_catchup(const basalt::model::PrefillRequest& r) override;
+    void draft_catchup_end() override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
                                       const int* n, int count) override;
@@ -136,6 +142,7 @@ private:
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
+    bool catchup_owns_buffers_ = false;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

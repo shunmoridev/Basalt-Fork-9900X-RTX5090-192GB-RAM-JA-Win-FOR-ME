@@ -7,6 +7,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/program/semi_lossy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -63,6 +64,19 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
+    else if (a == "--semi-lossy-target" || a == "--semi-lossy-conf") {
+        float& v = a == "--semi-lossy-target" ? o.semi_lossy_target : o.semi_lossy_conf;
+        if (!program::parse_semi_lossy(args.next(a.c_str()), 1.0f, v)) {
+            basalt::log::error("basalt", "%s needs a finite number in [0, 1]", a.c_str());
+            code = 2;
+        }
+    }
+    else if (a == "--semi-lossy-max-skip") {
+        if (!program::parse_semi_lossy(args.next(a.c_str()), program::kSemiLossyMaxSkip, o.semi_lossy_max_skip)) {
+            basalt::log::error("basalt", "%s needs an integer in [0, 8]", a.c_str());
+            code = 2;
+        }
+    }
     else if (a == "--mtp-q4-head") o.mtp_q4_head = args.next("--mtp-q4-head");
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
@@ -193,6 +207,10 @@ std::optional<int> finish_flags(Options& o) {
         o.resident_headroom = 0;
     }
     char effect[128];
+    if (o.semi_lossy_target > 0.0f)
+        o.lossy.push_back({"--semi-lossy-target", "DFlash2 can keep drafts within the target probability ratio"});
+    if (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0)
+        o.lossy.push_back({"--semi-lossy-conf", "DFlash2 can commit confident blocks before target comparison"});
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});

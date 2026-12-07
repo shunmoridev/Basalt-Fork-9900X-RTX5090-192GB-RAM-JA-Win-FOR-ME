@@ -272,6 +272,45 @@ Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     return {};
 }
 
+int QfnSession::stale_draft_rows() const {
+    return semi_lossy_drafts() && solo_now() && e_.slots_running_ <= 1 && !e_.multi_gpu && !e_.mtp_on
+               ? e_.dflash2.drafts() : 0;
+}
+
+Result QfnSession::draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf, int& n) {
+    const int rows = stale_draft_rows();
+    if (rows == 0 || grounded != e_.solo_pos_ + e_.solo_kept_)
+        return {Status::Error, "qwen4exp: the chain must start at the last kept window"};
+    const cudaStream_t stream = e_.ver.stream();
+    std::string err;
+    if (!e_.dflash2.draft_stale(b_, anchor, pos, grounded, stream, err))
+        return {Status::Error, err};
+    n = e_.dflash2.take(stream, ids, conf, rows);
+    if (cudaStreamQuery(stream) != cudaSuccess)
+        return {Status::Error, "qwen4exp: reading the chained draft failed"};
+    return {};
+}
+
+Result QfnSession::draft_catchup(const basalt::model::PrefillRequest& r) {
+    std::string err;
+    if (stale_draft_rows() == 0 || r.n_tokens < 1 || r.pos != e_.solo_pos_ + e_.solo_kept_)
+        return {Status::Error, "qwen4exp: invalid draft catch-up range"};
+    if (!e_.ver.wait_commit(err)) return {Status::Error, err};
+    const bool keep = std::exchange(e_.keep_own_, true);
+    catchup_owns_buffers_ |= !keep;
+    const bool read = e_.slot_read(b_, r, err) == 0;
+    std::string cleanup;
+    const bool restored = e_.read_finish(b_, cleanup);
+    e_.keep_own_ = keep;
+    if (!read) return {Status::Error, err};
+    if (!restored) return {Status::Error, cleanup};
+    return {};
+}
+
+void QfnSession::draft_catchup_end() {
+    if (std::exchange(catchup_owns_buffers_, false)) e_.release_kept_own();
+}
+
 Result QfnEngine::slot_bias(int b, const float* bias) {
     if ((size_t) b >= slot_bias_.size()) slot_bias_.resize((size_t) b + 1);
     std::vector<float>& v = slot_bias_[(size_t) b];

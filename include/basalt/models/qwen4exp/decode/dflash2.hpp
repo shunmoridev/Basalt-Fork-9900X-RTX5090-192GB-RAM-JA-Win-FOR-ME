@@ -101,6 +101,7 @@ public:
                        std::string& err);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
+    bool draft_stale(int sess, int32_t anchor, int64_t pos, int64_t grounded, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
@@ -160,6 +161,7 @@ private:
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
+    bool draft_at(int sess, int32_t anchor, int64_t pos, int64_t ring_pos, cudaStream_t s, std::string& err);
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
