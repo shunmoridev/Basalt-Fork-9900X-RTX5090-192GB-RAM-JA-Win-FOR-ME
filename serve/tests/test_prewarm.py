@@ -74,7 +74,9 @@ def test_prewarm_http():
 
         out = result(job)
         assert out["status"] == "warmed" and out["cached_tokens"] > 0
-        assert len(out["branches"]) == 2 and out["warm_latency_ms"] > 0
+        assert len(out["branches"]) == 2
+        for branch in out["branches"]:
+            assert 0 <= branch["warm_latency_ms"] <= out["warm_latency_ms"]
         engine.release.clear()
         engine.started.clear()
         status, job = post(path, messages)

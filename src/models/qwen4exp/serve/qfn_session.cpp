@@ -29,11 +29,13 @@ void QfnSession::reset() {
     since_draft_ = 0;
     n_dr_ = 0;
     take_i_ = -1;
+    reset_dual_context();
 }
 
 void QfnSession::request_drafter_begin() {
     if (!e_.dual_on()) return;
     dual_ = {};
+    dual_context_pos_ = 0;
     dual_pick_ = -1;
     dual_draft_next_ = false;
     cum_ = basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Dflash2);
@@ -46,9 +48,36 @@ void QfnSession::request_drafter_end() {
                           b_, dual_.mtp_steps, dual_.df2_steps, dual_.gear_switches);
 }
 
-void QfnSession::dual_verified(int keep, int rows, bool own, const float* confidence) {
+void QfnSession::reset_dual_context() {
+    if (e_.o.dual_token_classes.empty()) return;
+    dual_.reset_context();
+    dual_context_pos_ = 0;
+}
+
+void QfnSession::stage_dual_context(const basalt::model::DecodeRequest& r) {
+    if (e_.o.dual_token_classes.empty()) return;
+    if (r.pos == 0) reset_dual_context();
+    dual_input_.assign(r.tokens, r.tokens + r.n_tokens);
+}
+
+void QfnSession::commit_dual_context(const int32_t* ids, int n, int64_t pos, bool react) {
+    const auto& classes = e_.o.dual_token_classes;
+    for (int64_t i = std::max(pos, dual_context_pos_); i < pos + n; ++i) {
+        const size_t id = (size_t) ids[i - pos];
+        dual_.committed(id < classes.size() ? classes[id] : 0, react);
+    }
+    dual_context_pos_ = std::max(dual_context_pos_, pos + n);
+}
+
+void QfnSession::dual_verified(int keep, int rows, bool own, const float* confidence, int64_t pos) {
     if (rows > 1 && own) dual_cum().observe(confidence, rows - 1, keep - 1);
-    dual_.verified(keep, own || rows == 1, e_.o.dual);
+    if (!e_.o.dual_token_classes.empty()) {
+        const bool reply = dual_pick_ >= 0;
+        commit_dual_context(dual_input_.data(), keep, pos, reply);
+        // The final accepted pick is already part of the reply. Its next window feeds it as row zero.
+        if (reply) commit_dual_context(&dual_pick_, 1, pos + keep, true);
+    }
+    dual_.verified(keep, own || rows == 1, e_.o.dual, confidence, own ? rows - 1 : 0);
 }
 
 bool QfnSession::dual_keep(const float* rows, const int32_t* picks, int keep, int64_t pos, std::string& err) {
@@ -128,7 +157,11 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
-    if (solo_win_) return e_.solo_window(b_, r);
+    if (solo_win_) {
+        const Result result = e_.solo_window(b_, r);
+        if (result.ok()) stage_dual_context(r);
+        return result;
+    }
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
@@ -154,7 +187,7 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         nk[i] = s.kept_ = kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
         if (rt.dual_on()) {
-            s.dual_verified(kept[i], Tw, s.own_, s.dp_);
+            s.dual_verified(kept[i], Tw, s.own_, s.dp_, s.pos0_);
             const float* rows = rt.ver.final_R_all() + (size_t) s.r0_ * rt.g.hc * rt.g.n_embd;
             rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
             const bool ok = s.dual_keep(rows, rt.win_out + s.r0_, kept[i], s.pos0_, err);
@@ -432,6 +465,7 @@ Result QfnSession::running_state(int64_t pos, bool save, basalt::core::RunningSt
 Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
     std::string err;
     if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
+    reset_dual_context();
     return {};
 }
 
@@ -446,6 +480,7 @@ Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int
 Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
+    reset_dual_context();
     return {};
 }
 
@@ -463,8 +498,12 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
+    if (r.pos < dual_context_pos_) reset_dual_context();
     const int64_t stopped = e_.slot_read(b_, r, err, this);
-    if (stopped == 0) return {};
+    if (stopped == 0) {
+        if (!e_.o.dual_token_classes.empty()) commit_dual_context(r.tokens, r.n_tokens, r.pos, false);
+        return {};
+    }
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
 }

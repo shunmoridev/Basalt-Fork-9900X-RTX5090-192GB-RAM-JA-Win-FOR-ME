@@ -72,6 +72,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
         const bool dual = o.drafter == "dual" && (!o.spec_given || o.spec >= 2);
+        if (o.dual.context && (!o.serve || o.drafter != "dual"))
+            return fatal_start_error("--dual-router context needs --serve and --drafter dual");
         if (dual && (!o.serve || !one_card || !has_mtp || srcs.dflash2.empty()))
             return fatal_start_error("--drafter dual needs serving on one GPU and a pack with both MTP and DFlash2");
         if (dual && o.dual.demote >= o.dual.promote)
