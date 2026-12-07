@@ -153,7 +153,8 @@ public:
     void print_info() override {
         // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
         // the solo window), so no request moves between the solo session and a slot
-        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty() && !semi_lossy_solo();
+        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty() &&
+                                !semi_lossy_solo() && !sessions_[0]->solo_only();
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
@@ -959,6 +960,8 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
+        if (chain_drafts_ > 0)
+            return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         if (n_draft_ > 0 && conf_[0] > 1.5f)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         const int T = rt_.policy->window(conf_.data(), n_draft_);
@@ -1051,7 +1054,16 @@ public:
         req_sp.counter = draws_;
         tree_acc_ = -1;
         if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+        const bool score_timing = ppl != nullptr && draft_log_ != nullptr;
+        const auto start = score_timing ? Clock::now() : Clock::time_point{};
         const basalt::model::Result r = rt_.session().decode_window(d);
+        if (r.ok() && score_timing) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            int exact = 0;
+            for (int t = 0; t < T; ++t) exact += outv[(size_t) t] == ppl->token(p + t + 1);
+            std::fprintf(draft_log_, "V %d %d %.6f\n", T, exact, ms);
+        }
+        if (r.ok() && T > 8) ++wide_windows_gt8;
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
         refused_ = r.status == basalt::model::Status::Refused;
@@ -1077,6 +1089,12 @@ public:
         // A neural window can also carry a suffix continuation. Only its neural rows may be relaxed.
         if (tools && hybrid_suffix_start_ > 0) end = std::min(end, hybrid_suffix_start_);
         if (accepted >= end) return true;
+        const auto reply_tail = std::span<const int32_t>(consumed).last(
+            std::min(consumed.size(), (size_t) produced_n));
+        if (semi_lossy_loop_detected(reply_tail)) {
+            ++semi_lossy_stats.loop_blocked;
+            return true;
+        }
         int stop = accepted;
         int* blocked = nullptr;
         if (code_scope_) {
@@ -1256,6 +1274,7 @@ public:
         return true;
     }
     void note_draft_probs(bool from_sfx, int n_neural) {
+        chain_rows_verified_ = !from_sfx && chain_drafts_ > 0 ? std::min(n_neural, kChainBlock + chain_drafts_) : 0;
         if (from_sfx || n_neural <= 0) window_conf_.clear();
         else window_conf_.assign(conf_.begin(), conf_.begin() + std::min(n_neural, n_draft_));
     }
@@ -1263,6 +1282,13 @@ public:
     // each row's pick is the draw of its own index, whatever the width of the window
     bool commit(int keep, std::string& e, int phase) {
         if (phase != 2) return true;
+        if (chain_rows_verified_ > 0) {
+            const int accepted = std::min(keep - 1, chain_rows_verified_);
+            df2_chain_stats.b1_rows += std::min(chain_rows_verified_, kChainBlock);
+            df2_chain_stats.b2_rows += std::max(0, chain_rows_verified_ - kChainBlock);
+            df2_chain_stats.b1_acc += std::min(accepted, kChainBlock);
+            df2_chain_stats.b2_acc += std::max(0, accepted - kChainBlock);
+        }
         draws_ += (uint64_t) keep;
         basalt::model::ModelSession* s = &rt_.session();
         const basalt::model::Result r = s->decode_kept(&s, &keep, 1);
@@ -1282,6 +1308,7 @@ public:
     bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_suffix_start_ = 0;
+        chain_drafts_ = 0;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0 && !rt_.session().keeps_inactive_draft_history()) {
@@ -1329,6 +1356,23 @@ public:
                 }
             }
         }
+        if (req_dflash2_chain_conf > 0.0f && n_draft_ == kChainBlock &&
+            max_window() >= 2 * kChainBlock + 1 && skip_limit_ == 0) {
+            auto& session = rt_.session();
+            const int64_t pos = p + a + 1;
+            if (session.confident_draft_rows() == kChainBlock && pos + 2 * kChainBlock < runtime_.o.max_context &&
+                semi_lossy_prefix({drafts_.data(), kChainBlock}, {conf_.data(), kChainBlock}, req_dflash2_chain_conf,
+                                  [this](int32_t id) { return draft_token_safe(id); }) == kChainBlock) {
+                const auto r = session.draft_stale(drafts_[kChainBlock - 1], pos + kChainBlock, pos,
+                                                   drafts_.data() + kChainBlock, conf_.data() + kChainBlock, chain_drafts_, true);
+                if (!r.ok()) {
+                    runtime_.err = r.message;
+                    return false;
+                }
+                if (chain_drafts_ > 0) ++df2_chain_stats.offered;
+                n_draft_ += chain_drafts_;
+            }
+        }
         return true;
     }
     bool draft_fatal() const { return false; }
@@ -1361,7 +1405,9 @@ public:
     void mark_loop_end() {}
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() {
+        if (ppl != nullptr && draft_log_ != nullptr) std::fflush(draft_log_);
+    }
 
 private:
     CodeScopeTracker::Token scope_token(int32_t id) const {
@@ -1535,6 +1581,8 @@ private:
     std::optional<basalt::spec::ThinkShadow> shadow_;
     basalt::spec::SuffixHits suffix_hits_;
     int n_draft_ = 0;
+    static constexpr int kChainBlock = 7;
+    int chain_drafts_ = 0, chain_rows_verified_ = 0;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_{};
     std::string error_;

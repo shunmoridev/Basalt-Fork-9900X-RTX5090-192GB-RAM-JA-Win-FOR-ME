@@ -52,6 +52,7 @@ Flow Request::parse() {
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     req_semi_lossy_target = runtime_.o.semi_lossy_target;
+    req_dflash2_chain_conf = runtime_.o.dflash2_chain_conf;
     req_semi_lossy_scope = runtime_.o.semi_lossy_scope;
     req_semi_lossy_conf = runtime_.o.semi_lossy_conf;
     req_semi_lossy_max_skip = runtime_.o.semi_lossy_max_skip;
@@ -104,6 +105,13 @@ Flow Request::parse() {
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
             else if (key == "relax") req_relax = fv;
             // A wire override can tune an experiment enabled by the operator.
+            else if (key == "dflash2_chain_conf" && runtime_.o.dflash2_chain_conf > 0.0f) {
+                const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);
+                if (!parse_semi_lossy(value, 1.0f, req_dflash2_chain_conf)) {
+                    std::printf("ERR invalid dflash2_chain_conf\n");
+                    return Flow::next;
+                }
+            }
             else if (key == "semi_lossy_target" || key == "semi_lossy_conf" || key == "semi_lossy_max_skip" ||
                      key == "semi_lossy_prefix" || key == "semi_lossy_scope") {
                 const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);

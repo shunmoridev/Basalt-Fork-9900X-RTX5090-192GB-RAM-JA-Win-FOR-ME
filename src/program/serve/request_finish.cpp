@@ -113,17 +113,26 @@ Flow Request::complete() {
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
     if (!ram_out) {
-        char extra[384];
+        char extra[640];
+        int extra_len = 0;
         extra[0] = '\0';
         if (semi_lossy_stats.enabled) {
             const auto& s = semi_lossy_stats;
-            std::snprintf(extra, sizeof extra,
+            extra_len = std::snprintf(extra, sizeof extra,
                           " semi_lossy_relaxed=%d semi_lossy_skipped_blocks=%d semi_lossy_skipped_toks=%d"
                           " semi_lossy_catchups=%d semi_lossy_catchup_ms=%.3f semi_lossy_verify_ms=%.3f"
                           " semi_lossy_draft_ms=%.3f semi_lossy_target_ms=%.3f"
-                          " semi_lossy_scope_blocked=%d semi_lossy_guard_blocked=%d",
+                          " semi_lossy_scope_blocked=%d semi_lossy_guard_blocked=%d semi_lossy_loop_blocked=%d",
                           s.relaxed, s.skipped_blocks, s.skipped_tokens, s.catchups, s.catchup_ms,
-                          s.verify_ms, s.draft_ms, s.target_ms, s.scope_blocked, s.guard_blocked);
+                          s.verify_ms, s.draft_ms, s.target_ms, s.scope_blocked, s.guard_blocked, s.loop_blocked);
+        }
+        if (wide_windows_gt8 > 0 || req_dflash2_chain_conf > 0.0f) {
+            const auto& s = df2_chain_stats;
+            const size_t at = (size_t) std::clamp(extra_len, 0, (int) sizeof extra - 1);
+            std::snprintf(extra + at, sizeof extra - at,
+                          " wide_windows_gt8=%d df2_chain_offered=%d df2_chain_b1_rows=%d df2_chain_b2_rows=%d"
+                          " df2_chain_b1_acc=%d df2_chain_b2_acc=%d",
+                          wide_windows_gt8, s.offered, s.b1_rows, s.b2_rows, s.b1_acc, s.b2_acc);
         }
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld%s\n",
                     (long long) produced_n,

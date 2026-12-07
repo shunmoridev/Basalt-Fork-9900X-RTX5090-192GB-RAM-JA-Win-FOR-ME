@@ -151,14 +151,15 @@ public:
     /// verifier refuses every later window.  True when the streams finished.
     bool release_gpu_waits(int timeout_ms);
 
-    /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
+    /// `max_t` <= kVerifyMaxT. `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
-    int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
+    int solo_max_t() const { return max_t_ < solo_cap_ ? max_t_ : solo_cap_; }
+    void set_solo_cap(int cap) { solo_cap_ = cap; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
@@ -655,12 +656,14 @@ private:
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
     bool ple_side_ = false;          // the window's graph computes them there (the host raises h_flag_[8] with the rows)
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    static constexpr int kSoloGraphs = basalt::kernels::kVerifySoloMaxT + 1;
+    int solo_cap_ = basalt::kernels::kVerifySegMaxT;
+    cudaGraphExec_t exec_[kSoloGraphs] = {};
+    cudaGraphExec_t exec_nr_[kSoloGraphs] = {};   // doorbell variant of an otherwise all-resident stage
     cudaGraphExec_t commit_exec_ = nullptr;
     struct SoloGraphs {
-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit = false;   // still pointed at an earlier session
+        cudaGraphExec_t exec[kSoloGraphs] = {}, exec_nr[kSoloGraphs] = {}, commit = nullptr;
+        bool stale[kSoloGraphs] = {}, stale_nr[kSoloGraphs] = {}, stale_commit = false;
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -669,7 +672,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_ = false;
+    bool stale_[kSoloGraphs] = {}, stale_nr_[kSoloGraphs] = {}, stale_commit_ = false;
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 

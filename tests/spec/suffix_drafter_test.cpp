@@ -155,6 +155,22 @@ void unit_tests() {
         const int nb = d.propose(8, out_b);
         check(na == nb && std::memcmp(out_a, out_b, 8 * sizeof(int32_t)) == 0, "propose_after matches append + propose");
     }
+    {   // the wide lookup can append after a neural proposal or fill all draft rows on its own
+        SuffixDrafter d(15);
+        std::vector<int32_t> doc;
+        for (int i = 100; i < 130; ++i) doc.push_back(i);
+        doc.push_back(999);
+        for (int i = 100; i < 108; ++i) doc.push_back(i);
+        d.append(doc.data(), doc.size());
+        int32_t wide[15] = {108, 109, 110, 111, 112, 113, 114};
+        int matched = 0;
+        const int n = d.propose_after(wide, 7, 8, wide + 7, &matched);
+        check(n == 8 && matched == 15 && wide[7] == 115 && wide[14] == 122,
+              "a seven-token neural block can grow to fifteen drafts in the same buffer");
+        d.append(wide, 7);
+        check(d.propose(15, wide) == 15 && wide[0] == 115 && wide[14] == 129,
+              "exact lookup can fill a sixteen-row verify window");
+    }
     {   // sync() extends incrementally on matching prefix and resets cleanly on divergence or shrink
         SuffixDrafter inc(3, 64, 4096);
         std::vector<int32_t> turn1;

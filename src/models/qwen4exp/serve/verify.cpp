@@ -163,6 +163,14 @@ int QfnEngine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    if (o.spec > basalt::kernels::kVerifySegMaxT && o.serve) {
+        if (n_stages > 1 || peer.valid() || !xpeers.empty() || g.n_expert_used * o.spec > basalt::kernels::kDmCap ||
+            (g.n_gdn_layers() > 0 && !basalt::kernels::dec_gdn_rec_supported((int) g.n_embd))) {
+            basalt::log::error("basalt serve", "wide solo verify needs one GPU and supported GDN and expert-plan geometry");
+            return 1;
+        }
+        ver.set_solo_cap(o.spec);
+    }
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(&native_head, n_vocab, err))) {

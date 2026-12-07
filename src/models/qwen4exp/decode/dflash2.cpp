@@ -663,9 +663,16 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 }
 
 bool Dflash2Drafter::draft_stale(int sess, int32_t anchor, int64_t pos, int64_t grounded, cudaStream_t s, std::string& err) {
-    if (grounded < 0 || grounded >= pos || !deferred_taps_.empty()) {
+    if (sess < 0 || (size_t) sess >= rings_.size() || grounded < 0 || grounded >= pos) {
         err = "dflash2: invalid grounded context for a chained draft";
         return false;
+    }
+    if (!deferred_taps_.empty()) {
+        const auto& taps = deferred_taps_[(size_t) sess];
+        if (taps.n != 0 || taps.end_committed != grounded) {
+            err = "dflash2: the chained draft needs its grounded taps committed";
+            return false;
+        }
     }
     // The scratch block sits directly after the last real tap, omitting the gap from attention.
     // Its RoPE positions still follow the emitted sequence.

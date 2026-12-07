@@ -314,7 +314,9 @@ public:
     virtual int32_t draft_target_argmax(int) const { return -1; }
     virtual bool draft_control_token(int32_t) const { return false; }
     virtual int stale_draft_rows() const { return 0; }
-    virtual Result draft_stale(int32_t, int64_t, int64_t, int32_t*, float*, int&) {
+    virtual int confident_draft_rows() const { return 0; }
+    virtual bool solo_only() const { return false; }
+    virtual Result draft_stale(int32_t, int64_t, int64_t, int32_t*, float*, int&, bool = false) {
         return {Status::NotImplemented, "this session cannot draft from stale context"};
     }
     virtual Result draft_catchup(const PrefillRequest&) {

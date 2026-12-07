@@ -13,6 +13,16 @@
 
 namespace basalt::program {
 
+inline bool semi_lossy_loop_detected(std::span<const int32_t> consumed) {
+    for (size_t period = 4; period <= 24; ++period) {
+        const size_t copies = period >= 8 && period <= 16 ? 2 : 3;
+        if (copies * period > consumed.size()) continue;
+        const auto start = consumed.end() - copies * period;
+        if (std::equal(start, consumed.end() - period, start + period)) return true;
+    }
+    return false;
+}
+
 inline bool parse_semi_lossy_scope(std::string_view raw, SemiLossyScope& value) {
     if (raw == "all") value = SemiLossyScope::All;
     else if (raw == "code") value = SemiLossyScope::Code;

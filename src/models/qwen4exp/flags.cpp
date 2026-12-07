@@ -64,6 +64,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
+    else if (a == "--dflash2-chain-conf") {
+        if (!program::parse_semi_lossy(args.next(a.c_str()), 1.0f, o.dflash2_chain_conf)) {
+            basalt::log::error("basalt", "--dflash2-chain-conf needs a finite number in [0, 1]");
+            code = 2;
+        }
+    }
     else if (a == "--semi-lossy-target" || a == "--semi-lossy-conf") {
         float& v = a == "--semi-lossy-target" ? o.semi_lossy_target : o.semi_lossy_conf;
         if (!program::parse_semi_lossy(args.next(a.c_str()), 1.0f, v)) {
