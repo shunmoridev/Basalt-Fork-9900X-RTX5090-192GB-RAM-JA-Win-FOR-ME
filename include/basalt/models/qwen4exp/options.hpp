@@ -11,10 +11,20 @@ struct DualDraftOptions {
     float promote = 2.35f;
     float demote = 2.25f;
     int probe_after = 24;
+    bool context = false;
+    float retain_mtp = 3.2f;
+    float code_ratio = 0.65f;
+    float code_min_mean = 1.80f;
+    float code_max_mean = 3.15f;
+    int code_dwell = 2;
+    float kana_ratio = 0.35f;
+    float kana_promote_bonus = 0.35f;
+    int kana_cooldown = 2;
 };
 
 struct Options : CommonOptions {
     DualDraftOptions dual;
+    std::vector<uint8_t> dual_token_classes;   ///< CPU-only router table, built from the loaded pack
     bool ja_anti_cn = false;
     /// The forms the pack's weights are in, from its sections (qfn_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)

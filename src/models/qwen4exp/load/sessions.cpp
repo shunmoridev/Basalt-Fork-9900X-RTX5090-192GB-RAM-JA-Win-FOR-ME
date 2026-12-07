@@ -4,6 +4,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
 #include "ja_guard.hpp"
+#include "../serve/dual_drafter.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -480,7 +481,8 @@ int sessions(Context& context) {
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     std::unique_ptr<basalt::core::DeviceArena> standing_draft_bias;
-    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn || o.think_shadow_suffix)) {
+    const bool context_router = o.dual.context && mtp_on && df_on;
+    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn || o.think_shadow_suffix || context_router)) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
         basalt::program::grammar::PackVocab pv;
@@ -499,6 +501,15 @@ int sessions(Context& context) {
             o.think_temperatures.open = pv.think_open;
             o.think_temperatures.close = pv.think_close;
             basalt::log::info("basalt sampling", "think_open=%d think_close=%d", pv.think_open, pv.think_close);
+        }
+        if (context_router) {
+            if (pv.think_open < 0 || pv.think_close < 0 || pv.think_open == pv.think_close)
+                return fatal_start_error("--dual-router context needs thinking markers in the pack tokenizer");
+            o.dual_token_classes.resize((size_t) n_vocab);
+            for (int32_t id = 0; id < n_vocab; ++id) {
+                o.dual_token_classes[(size_t) id] = id == pv.think_open ? serve::CLASS_THINK_OPEN
+                    : id == pv.think_close ? serve::CLASS_THINK_CLOSE : serve::classify_dual_token(pv.vocab->bytes(id));
+            }
         }
         if (o.ja_anti_cn) {
             o.standing_logit_bias.resize((size_t) n_vocab);

@@ -138,6 +138,7 @@ void usage() {
                  "                       one card; not with a layer split), mtp (the default with several cards),\n"
                  "                       or dual (switch between both on one card when serving)\n"
                  "  --dual-promote F --dual-demote F --dual-probe-after N  dual drafter's switching policy\n"
+                 "  --dual-router context  enable context-aware dual-drafter switching\n"
                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"

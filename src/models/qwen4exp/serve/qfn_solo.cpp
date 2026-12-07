@@ -163,7 +163,7 @@ Result QfnEngine::solo_kept(QfnSession& session, int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     if (dual_on()) {
-        session.dual_verified(keep, solo_T_, solo_own_, solo_conf_);
+        session.dual_verified(keep, solo_T_, solo_own_, solo_conf_, solo_pos_);
         if (!session.dual_.block() && session.dual_draft_next_) {
             session.dual_pick_ = -1;   // the MTP proposal will write these rows directly
         } else if (!session.dual_keep(ver.final_R_all(), solo_out, keep, solo_pos_, e)) {

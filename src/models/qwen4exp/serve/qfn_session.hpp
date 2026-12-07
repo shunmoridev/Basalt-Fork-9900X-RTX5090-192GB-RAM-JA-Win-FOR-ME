@@ -124,7 +124,12 @@ private:
     basalt::core::DraftCumAdapt& dual_cum() { return dual_.block() ? cum_ : dual_mtp_cum_; }
     int dual_store() const { return e_.batch_spec ? b_ : e_.mtp.main_store(); }
     bool dual_keep(const float* rows, const int32_t* picks, int keep, int64_t pos, std::string& err);
-    void dual_verified(int keep, int rows, bool own, const float* confidence);
+    void dual_verified(int keep, int rows, bool own, const float* confidence, int64_t pos);
+    void stage_dual_context(const basalt::model::DecodeRequest& r);
+    void commit_dual_context(const int32_t* ids, int n, int64_t pos, bool react);
+    void reset_dual_context();
+    std::vector<int32_t> dual_input_;
+    int64_t dual_context_pos_ = 0;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};

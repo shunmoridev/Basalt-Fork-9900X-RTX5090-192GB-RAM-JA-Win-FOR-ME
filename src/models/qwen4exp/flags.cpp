@@ -88,6 +88,14 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             code = 2;
         }
     }
+    else if (a == "--dual-router") {
+        const std::string_view mode = args.next("--dual-router");
+        if (mode == "context") o.dual.context = true;
+        else {
+            basalt::log::error("basalt", "--dual-router: expected context");
+            code = 2;
+        }
+    }
     else if (a == "--dual-promote" || a == "--dual-demote" || a == "--dual-probe-after") {
         const char* raw = args.next(a.c_str());
         char* end = nullptr;
