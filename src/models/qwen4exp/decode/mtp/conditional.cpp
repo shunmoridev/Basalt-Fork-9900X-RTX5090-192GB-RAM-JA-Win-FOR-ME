@@ -10,7 +10,7 @@ using namespace mtp_detail;
 bool MtpDrafter::prewarm(std::string& err) {
     const OnDevice on_device(device_);
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
-    if (cond_off_ || max_steps < 2) return true;
+    if (!capture_ || cond_off_ || max_steps < 2) return true;
     const int saved = tier_;
     bool ok = true;
     for (int tier = 0; ok && tier < (tier2_.empty() ? 1 : 2); ++tier) {

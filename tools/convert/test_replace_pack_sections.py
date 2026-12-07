@@ -102,6 +102,37 @@ class ReplaceSections(unittest.TestCase):
         expected = mtp_blob(q2_0(values[:128]).reshape(128, 1, 18), q2_0(values[128:]).reshape(64, 1, 18))
         self.assertEqual(self.output.read_bytes(), expected)
 
+    def test_native_mtp_expert_attachment_copies_bytes(self):
+        pack = self.directory / "mtp.basalt"
+        meta = {"gguf_kv": {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": 64,
+                           "qwen4exp.expert_feed_forward_length": 64, "qwen4exp.expert_count": 1},
+                "mtp": {"expert_format": "q2_0"}}
+        writer = ModelWriter(str(pack))
+        sections = {"dflash2": b"other draft", "mtp/dense": b"dense", "mtp/draft_vocab": b"vocab", "hc_fp8": b"hc"}
+        for name, blob in sections.items():
+            writer.add_bytes(name, blob)
+        writer.add_bytes("mtp/experts", b"old experts")
+        writer.add_bytes("meta", json.dumps(meta).encode())
+        writer.close()
+        size = 3 * 64 * 2 * 34
+        raw = (self.directory / "experts.bin")
+        fields = (self.directory / "experts.txt")
+        fields.write_text(f"format native\ngu_type 8\nd_type 8\nn_expert 1\nn_embd 64\nn_ff 64\nblob_bytes {size}\n")
+        raw.write_bytes(b"short")
+        with self.assertRaisesRegex(ValueError, "expected native Q8_0"):
+            replace_pack(pack, self.output, {}, mtp_experts_q8=self.directory)
+        expected = np.random.default_rng(19).bytes(size)
+        raw.write_bytes(expected)
+        with patch("sys.argv", ["replace_pack_sections.py", str(pack), str(self.output),
+                                "--mtp-experts-q8", str(self.directory)]), redirect_stdout(io.StringIO()):
+            main()
+        out = ModelFile(str(self.output))
+        self.assertEqual(out.read("mtp/experts"), expected)
+        self.assertEqual(json.loads(out.read("meta"))["mtp"]["expert_format"], "q8_0")
+        self.assertEqual(ModelFile(str(pack)).read("mtp/experts"), b"old experts")
+        for name, data in sections.items():
+            self.assertEqual(out.read(name), data)
+
 
 if __name__ == "__main__":
     unittest.main()

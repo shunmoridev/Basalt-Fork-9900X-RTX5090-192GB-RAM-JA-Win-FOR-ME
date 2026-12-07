@@ -114,6 +114,7 @@ struct Options : CommonOptions {
     std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
     std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one and runs on one card)
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    std::string mtp_q4_head;      ///< optional Q4_0 rows in the pack's base draft vocabulary order
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {
         return !mtp.empty() && mtp_window > 0 ? mtp_window + 64 : 0;

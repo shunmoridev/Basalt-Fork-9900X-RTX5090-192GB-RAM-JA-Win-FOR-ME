@@ -62,7 +62,7 @@ def check_head_i8(base: ModelFile, path: Path, meta: bytes) -> None:
 
 
 def replace_pack(src: Path, out: Path, replacements: dict[str, Path], *, drafter: Path | None = None,
-                 head_i8: Path | None = None) -> None:
+                 head_i8: Path | None = None, mtp_experts_q8: Path | None = None) -> None:
     base = ModelFile(str(src))
     data: dict[str, Path | bytes] = dict(replacements)
     if head_i8 is not None:
@@ -70,12 +70,25 @@ def replace_pack(src: Path, out: Path, replacements: dict[str, Path], *, drafter
             raise ValueError("head_i8 was specified twice")
         check_head_i8(base, head_i8, replacements["meta"].read_bytes() if "meta" in data else base.read("meta"))
         data["head_i8"] = head_i8
-    if not drafter and "mtp/draft_vocab" not in data:
+    if not drafter and mtp_experts_q8 is None and "mtp/draft_vocab" not in data:
         clone(base, out, data)
         return
 
     meta = json.loads(Path(replacements["meta"]).read_bytes() if "meta" in replacements else base.read("meta"))
     kv = meta["gguf_kv"]
+    if mtp_experts_q8 is not None:
+        if "mtp/experts" in data or kv.get("general.architecture") != "qwen4exp":
+            raise ValueError("--mtp-experts-q8 requires a qwen4exp pack and replaces mtp/experts itself")
+        mtp = meta["mtp"]
+        if mtp["expert_format"] not in ("q2_0", "q8_0"):
+            raise ValueError("unsupported source MTP expert format")
+        h, ff, ne = (int(kv["qwen4exp." + key]) for key in
+                     ("embedding_length", "expert_feed_forward_length", "expert_count"))
+        data["mtp/experts"], _, _ = sections.native_q8_experts(mtp_experts_q8, h, ff, ne)
+        mtp.pop("source_sha256", None)
+        mtp["expert_format"] = "q8_0"
+        mtp["from"] = "Q8_0/BF16 MTP runtime export with native Q8_0 routed experts"
+        data["meta"] = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     tokens = kv.get("tokenizer.ggml.tokens")
     vocab = len(tokens) if isinstance(tokens, list) else int(kv.get("qwen4exp.vocab_size", 0))
     if "mtp/draft_vocab" in replacements:
@@ -107,6 +120,8 @@ def main() -> None:
                         help="Replace a section. Include related indexes and metadata when the layout changes.")
     parser.add_argument("--drafter", type=Path, help="Replace Qwen4Exp DFlash2 from its safetensors directory.")
     parser.add_argument("--replace-head-i8", type=Path, help="Replace head_i8 with an INT8 code and FP32 scale section of the same shape.")
+    parser.add_argument("--mtp-experts-q8", type=Path, metavar="RUNTIME_DIR",
+                        help="Copy the MTP runtime export's native Q8_0 experts without requantizing.")
     args = parser.parse_args()
     replacements = {}
     for item in args.replace:
@@ -114,10 +129,11 @@ def main() -> None:
         if not separator or not name or not path or name in replacements:
             parser.error(f"expected one SECTION=FILE per section, got {item!r}")
         replacements[name] = Path(path)
-    if not replacements and args.drafter is None and args.replace_head_i8 is None:
-        parser.error("supply --replace, --drafter or --replace-head-i8")
+    if not replacements and args.drafter is None and args.replace_head_i8 is None and args.mtp_experts_q8 is None:
+        parser.error("supply --replace, --drafter, --replace-head-i8 or --mtp-experts-q8")
     try:
-        replace_pack(args.source, args.output, replacements, drafter=args.drafter, head_i8=args.replace_head_i8)
+        replace_pack(args.source, args.output, replacements, drafter=args.drafter, head_i8=args.replace_head_i8,
+                     mtp_experts_q8=args.mtp_experts_q8)
     except (KeyError, OSError, ValueError, sections.ConvertError) as exc:
         parser.exit(1, f"replace-pack: {exc}\n")
     print(f"done: {args.output} ({args.output.stat().st_size} bytes)")

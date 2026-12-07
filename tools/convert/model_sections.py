@@ -61,6 +61,19 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
         partial.unlink(missing_ok=True)
 
 
+def native_q8_experts(runtime: pathlib.Path, width: int, ff: int, count: int) -> tuple[pathlib.Path, int, int]:
+    fields = dict(line.split() for line in (runtime / "experts.txt").read_text(encoding="utf-8").splitlines() if line)
+    gate_bytes = ff * (width // 32) * 34
+    stride = 2 * gate_bytes + width * (ff // 32) * 34
+    required = {"format": "native", "gu_type": "8", "d_type": "8", "n_expert": str(count),
+                "n_embd": str(width), "n_ff": str(ff), "blob_bytes": str(stride)}
+    src = runtime / "experts.bin"
+    if (min(width, ff, count) <= 0 or width % 32 or ff % 32 or any(fields.get(k) != v for k, v in required.items())
+            or src.stat().st_size != count * stride):
+        raise ValueError("expected native Q8_0 gate/up/down on the pack's MTP geometry")
+    return src, gate_bytes, stride
+
+
 FLOAT = {"BF16", "F32", "F16"}
 ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`

@@ -40,8 +40,8 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         if (tier2_recent_ > 0) --tier2_recent_;
     }
     // the chain in one graph (falls back to the graphs below for good if it cannot be built)
-    const bool cond = !cond_off_ && max_steps > 1 && capture_cond(T, max_steps);
-    if (!cond) {
+    const bool cond = capture_ && !cond_off_ && max_steps > 1 && capture_cond(T, max_steps);
+    if (capture_ && !cond) {
         if (!capture_round(T, err)) return false;
         for (int j = 1; j < max_steps; ++j)
             if (!capture_step(j, err)) return false;
@@ -95,7 +95,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         decode_gaps().mark(6);
         const cudaGraphExec_t first = cond ? cond_exec_[tier_][T] : round_exec_[tier_][T];
         decode_events().record(DecodeEvents::kDraftPre, cs_);
-        if (cudaGraphLaunch(first, cs_) != cudaSuccess) {
+        if (capture_ ? cudaGraphLaunch(first, cs_) != cudaSuccess : !record_round(T, false, err)) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -131,7 +131,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         chain_steps_ = max_steps;
         for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {
             if (!cond) {   // the conditional graph runs step j on the device by the same comparison
-                if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
+                if (capture_ ? cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess : !record_step(j, true, err)) {
                     cs_busy_ = true;
                     err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                     return false;

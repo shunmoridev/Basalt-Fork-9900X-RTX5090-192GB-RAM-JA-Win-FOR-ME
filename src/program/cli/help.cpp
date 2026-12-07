@@ -93,6 +93,8 @@ void usage() {
 
                  "  --dump-routing PATH  write the routed expert ids and weights per layer per position\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
+                 "                       when serving with MTP, applies to the draft layer\n"
+                 "  --mtp-q4-head PATH   test external Q4_0 proposal rows for the base MTP draft vocabulary\n"
                  "  --vision             --serve takes images and videos, encoded in this process (it reads the model\n"
                  "                       file's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\n"
                  "                       for the encoder and give them back refilled\n"
