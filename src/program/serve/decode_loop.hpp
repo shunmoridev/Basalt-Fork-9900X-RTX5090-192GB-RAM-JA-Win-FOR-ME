@@ -206,6 +206,7 @@ Flow Request::decode_loop(B& b) {
                 scan_from = miss + 1;
             }
         }
+        if constexpr (SemiLossy) b.finish_relaxation(emit_a);
         if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit
             constexpr int S = basalt::kernels::kLogprobStride;
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);
@@ -289,7 +290,7 @@ Flow Request::decode_loop(B& b) {
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
-        b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
+        b.window_timing(T, a, from_sfx, from_grammar, round0, tw0, tw1, tw2);
         // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
         rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping
         rec.site = "decode_window";

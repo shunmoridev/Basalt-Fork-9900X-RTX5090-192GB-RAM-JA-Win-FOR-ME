@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "basalt/program/options.hpp"
+#include "basalt/program/tool_code_scope.hpp"
 
 namespace basalt::program {
 
@@ -16,6 +17,7 @@ inline bool parse_semi_lossy_scope(std::string_view raw, SemiLossyScope& value) 
     if (raw == "all") value = SemiLossyScope::All;
     else if (raw == "code") value = SemiLossyScope::Code;
     else if (raw == "code-safe") value = SemiLossyScope::CodeSafe;
+    else if (raw == "code-tools") value = SemiLossyScope::CodeTools;
     else return false;
     return true;
 }
@@ -60,9 +62,16 @@ inline bool scoped_guard_blocks(SemiLossyScope scope, uint8_t target, uint8_t dr
 
 class CodeScopeTracker {
 public:
+    struct Token { std::string_view bytes; bool control; };
+    explicit CodeScopeTracker(SemiLossyScope scope = SemiLossyScope::Code, bool marked_controls = false)
+        : tools_(scope == SemiLossyScope::CodeTools), marked_controls_(tools_ && marked_controls) {}
+
     // Prompt text seeds the exclusions. Fence and raw-code detection start with the reply.
-    void prompt(std::string_view bytes) {
-        for (char c : bytes) tag_byte(c);
+    void prompt(std::string_view bytes, bool control = false) {
+        for (char c : bytes) {
+            if (tools_) tool_byte(c, control);
+            else tag_byte(c);
+        }
     }
     template <class Text>
     bool advance_verified_prefix(std::span<const int32_t> ids, std::span<const int64_t> eos, Text text) {
@@ -73,16 +82,25 @@ public:
         return true;
     }
     bool in_code() const {
+        if (tools_ && excluded_ == 2) return !tag_mask_ && tool_.in_code();
         return !excluded_ && !tag_mask_ && (fence_width_ > 0 || raw_ == Raw::Active) && line_ != Line::Markers && line_ != Line::Close;
     }
     // Return whether the entire token is eligible, including its boundaries. The copy used to probe a draft
     // never becomes request state until the corresponding tokens are emitted.
-    bool consume(std::string_view bytes) {
+    bool consume(Token token) { return consume(token.bytes, token.control); }
+    bool consume(std::string_view bytes, bool control = false) {
         bool body = !bytes.empty() && in_code();
         for (char c : bytes) {
             const bool was_excluded = excluded_ != 0;
-            const bool tagged = tag_byte(c);
+            if (tools_ && (was_excluded || (marked_controls_ && control))) {
+                body = tool_byte(c, control) && body;
+                if (raw_ == Raw::Active) raw_ = Raw::Off;
+                plain_line(c);
+                continue;
+            }
+            const bool tagged = !marked_controls_ && tag_byte(c);
             if (was_excluded || excluded_) {
+                if (tools_ && excluded_ == 2) tool_ = {};
                 if (raw_ == Raw::Active) raw_ = Raw::Off;
                 plain_line(c);
                 body = false;
@@ -92,7 +110,7 @@ public:
             if (!fence_width_ && line_ != Line::Markers && line_ != Line::Open) raw_byte(c);
             if (!tagged || !tag_mask_) body = body && in_code();
         }
-        return body && in_code();
+        return !control && body && in_code();
     }
 
 private:
@@ -100,6 +118,15 @@ private:
     enum class Raw : uint8_t { Prefix, Active, Off };
     enum class Language : uint8_t { Hash, Slash, Sql };
     enum class Lex : uint8_t { Text, Quote, LineComment, BlockComment };
+
+    bool tool_byte(char c, bool control) {
+        const auto before = excluded_;
+        const bool track_tag = marked_controls_ ? control : before != 2 || tool_.text_controls();
+        if (track_tag) tag_byte(c);
+        if (!(before & 2) && (excluded_ & 2)) tool_ = {};
+        if (before != 2 || excluded_ != 2 || control) return false;
+        return tool_.consume(c);
+    }
 
     bool tag_byte(char c) {
         uint8_t next = 0;
@@ -241,6 +268,8 @@ private:
     char fence_ = 0, marker_ = 0, quote_ = 0, raw_prev_ = 0;
     uint8_t excluded_ = 0, tag_mask_ = 0, tag_size_ = 0, indent_ = 0;
     bool escaped_ = false;
+    bool tools_, marked_controls_;
+    ToolCodeScope tool_;
 };
 
 template <class T>
