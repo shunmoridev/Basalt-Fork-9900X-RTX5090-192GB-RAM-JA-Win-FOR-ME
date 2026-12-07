@@ -2631,6 +2631,11 @@ if(BUILD_TESTING)
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
+  add_executable(mtp_q8_expert_parity tests/models/qwen4exp/kernels/mtp_q8_expert_parity.cpp)
+  target_include_directories(mtp_q8_expert_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mtp_q8_expert_parity PRIVATE model_qwen4exp ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mtp_q8_expert_parity COMMAND mtp_q8_expert_parity)
+  set_tests_properties(mtp_q8_expert_parity PROPERTIES TIMEOUT 120)
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float

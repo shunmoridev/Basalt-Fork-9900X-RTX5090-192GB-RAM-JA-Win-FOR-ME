@@ -20,6 +20,7 @@
 
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/on_device.hpp"
@@ -67,7 +68,7 @@ public:
     /// Allocates the draft layer's weights (their reads queued in `reads`, the caller's pass places them), its K/V and
     /// buffers for up to `max_t` rows.  Call before the VRAM expert tier is sized.
     bool load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& reads, std::string& err,
-              int64_t window = 32768);
+              int64_t window = 32768, const std::string& q4_head = {});
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
@@ -76,6 +77,7 @@ public:
     static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    void set_capture(bool enabled) { capture_ = enabled; }
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
     /// draft subset lacks queue for them.
     void begin_request(const int64_t* prompt, int64_t n);
@@ -372,6 +374,7 @@ private:
     // rows (dhead_ requantized, context rows as they fill), 2 the whole vocabulary (no subset)
     int q4_mode_ = -1;   // read at the first bind_bytes or bind
     uint8_t* q4_ = nullptr;
+    std::string q4_head_path_;
     int q4_mode() const;
     // mtp_q4head=3: the whole vocabulary's argmax and its probability through the head's 2-bit screen (q80_screen.hpp),
     // the near-best rows rescored from the main head's Q8_0 rows
@@ -400,6 +403,10 @@ private:
     void* proxy_scratch_ = nullptr;
     unsigned long long* gstamp_ = nullptr;   ///< --profile: the round's first and the draft's last GPU time
     FileRange draft_vocab_;   ///< the draft head's token subset, when the files have one
+    bool capture_ = true;
+    basalt::kernels::NativeExpertLayout q8_experts_;
+    basalt::kernels::DmPlan* q8_expert_plan_ = nullptr;
+    unsigned int* q8_expert_sync_ = nullptr;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
     float* probs_ = nullptr;

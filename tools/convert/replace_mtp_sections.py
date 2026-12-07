@@ -68,14 +68,9 @@ def dense_sections(pack, runtime, scratch, meta):
 
 
 def expert_section(runtime, output, h, ff, ne):
-    fields = dict(line.split() for line in (runtime / "experts.txt").read_text(encoding="utf-8").splitlines() if line)
-    gu_bytes, down_bytes = ff * (h // 32) * 34, h * (ff // 32) * 34
-    stride = 2 * gu_bytes + down_bytes
-    required = {"format": "native", "gu_type": "8", "d_type": "8", "n_expert": str(ne),
-                "n_embd": str(h), "n_ff": str(ff), "blob_bytes": str(stride)}
-    src = runtime / "experts.bin"
-    if h % 64 or ff % 64 or any(fields.get(k) != v for k, v in required.items()) or src.stat().st_size != ne * stride:
-        raise ValueError("expected native Q8_0 gate/up/down on the pack's MTP geometry")
+    if h % 64 or ff % 64:
+        raise ValueError("Q2_0 expert widths must be multiples of 64")
+    src, gu_bytes, stride = sections.native_q8_experts(runtime, h, ff, ne)
     with src.open("rb") as stream, output.open("wb") as converted:
         for _ in range(ne):
             raw = np.frombuffer(stream.read(stride), dtype=np.uint8)
