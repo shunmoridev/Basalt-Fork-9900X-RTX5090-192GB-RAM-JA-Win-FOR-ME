@@ -307,6 +307,11 @@ public:
     virtual void request_drafter_end() {}
     virtual void draft_keep_pick(int32_t, bool) {}
     virtual bool semi_lossy_drafts() const { return false; }
+    virtual bool scoped_semi_lossy_drafts() const { return semi_lossy_drafts(); }
+    /// A verified mismatch adopted by the request, for drafters that keep the target picks as history.
+    virtual void draft_keep_relaxed(int, int32_t) {}
+    /// Argmax from a sampled verify row, when the verifier already has it on the host.
+    virtual int32_t draft_target_argmax(int) const { return -1; }
     virtual bool draft_control_token(int32_t) const { return false; }
     virtual int stale_draft_rows() const { return 0; }
     virtual Result draft_stale(int32_t, int64_t, int64_t, int32_t*, float*, int&) {
