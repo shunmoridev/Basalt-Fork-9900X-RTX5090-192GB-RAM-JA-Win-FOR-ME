@@ -10,7 +10,7 @@
     "mtp-window": 2048,
     "ple-io": "ram",
     "kv": "int8",
-    "max-context": 131072,
+    "max-context": 262144,
     "vision": "dynamic",
     "expert-cache": "auto",
     "vram-reserve-mib": 700,
