@@ -75,19 +75,23 @@ std::vector<uint8_t> host(const void* d, size_t bytes) {
 
 struct Gdn {
     float *state0, *state, *h, *qkv, *gate, *beta, *z, *y, *gamma;
-    int nl;
+    int nl, width, hv, channels;
+    size_t state_floats() const { return (size_t) S * hv * S + (size_t) channels * 3; }
 };
-Gdn make_gdn(std::mt19937& rng, int nl) {
+Gdn make_gdn(std::mt19937& rng, int nl, int width = MT, int hv = HV) {
     Gdn g;
     g.nl = nl;
-    g.state0 = dev_rand<float>(rng, nl * GDN_FLOATS, 0.1f);
-    CK(cudaMalloc(&g.state, nl * GDN_FLOATS * 4));
-    g.h = dev_rand<float>(rng, (size_t) nl * MT * C, 0.1f);
-    g.qkv = dev_rand<float>(rng, (size_t) nl * MT * C, 1.0f);
-    g.gate = dev_rand<float>(rng, (size_t) nl * MT * HV, 0.3f);
-    g.beta = dev_rand<float>(rng, (size_t) nl * MT * HV, 0.3f);
-    g.z = dev_rand<float>(rng, (size_t) MT * HV * S, 1.0f);
-    g.y = dev_rand<float>(rng, (size_t) MT * HV * S, 1.0f);
+    g.width = width;
+    g.hv = hv;
+    g.channels = (2 * HK + hv) * S;
+    g.state0 = dev_rand<float>(rng, nl * g.state_floats(), 0.1f);
+    CK(cudaMalloc(&g.state, nl * g.state_floats() * 4));
+    g.h = dev_rand<float>(rng, (size_t) nl * width * g.channels, 0.1f);
+    g.qkv = dev_rand<float>(rng, (size_t) nl * width * g.channels, 1.0f);
+    g.gate = dev_rand<float>(rng, (size_t) nl * width * hv, 0.3f);
+    g.beta = dev_rand<float>(rng, (size_t) nl * width * hv, 0.3f);
+    g.z = dev_rand<float>(rng, (size_t) width * hv * S, 1.0f);
+    g.y = dev_rand<float>(rng, (size_t) width * hv * S, 1.0f);
     g.gamma = dev_rand<float>(rng, S, 1.0f);
     return g;
 }
@@ -99,12 +103,15 @@ void gdn_ref(const Gdn& g, const int32_t* n_keep, cudaStream_t s) {
                             g.beta + (size_t) l * MT * HV, g.z, g.gamma, EPS, g.y, HK, HV, MT, n_keep, s, MT);
     }
 }
-void gdn_new(const Gdn& g, const int32_t* n_keep, cudaStream_t s, int blocks = 32) {
+GdnCommitLayers gdn_args(const Gdn& g, const int32_t* n_keep) {
     GdnCommitLayers a;
     a.state = g.state; a.h = g.h; a.qkv = g.qkv; a.gate = g.gate; a.beta = g.beta;
-    a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
-    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = g.nl; a.n_keep = n_keep;
-    gdn_commit_layers(a, s, blocks);
+    a.state_stride = g.state_floats(); a.h_stride = (size_t) g.width * g.channels; a.gb_stride = (size_t) g.width * g.hv;
+    a.C = g.channels; a.h_k = HK; a.h_v = g.hv; a.n_layers = g.nl; a.n_keep = n_keep;
+    return a;
+}
+void gdn_new(const Gdn& g, const int32_t* n_keep, cudaStream_t s, int blocks = 32) {
+    gdn_commit_layers(gdn_args(g, n_keep), s, blocks, g.width);
 }
 
 struct Qsa {
@@ -749,36 +756,39 @@ void finisher_bench(cudaStream_t) {
 // The GDN commit on the CPU (state rows r, head, column col; the conv history's last three inputs): the reference the
 // GPU forms must meet within rounding (__expf).
 void gdn_cpu(const std::vector<float>& st0, const std::vector<float>& h, const std::vector<float>& qkv,
-             const std::vector<float>& gate, const std::vector<float>& beta, int nl, int n, std::vector<float>& out) {
+             const std::vector<float>& gate, const std::vector<float>& beta, int nl, int n, std::vector<float>& out,
+             int width = MT, int hv = HV) {
     out = st0;
     const int qk = S * HK;
+    const int channels = (2 * HK + hv) * S;
+    const size_t state_floats = (size_t) S * hv * S + (size_t) channels * 3;
     for (int l = 0; l < nl; ++l) {
-        float* st = out.data() + (size_t) l * GDN_FLOATS;
-        const float* hl = h.data() + (size_t) l * MT * C;
-        for (int head = 0; head < HV; ++head) {
+        float* st = out.data() + (size_t) l * state_floats;
+        const float* hl = h.data() + (size_t) l * width * channels;
+        for (int head = 0; head < hv; ++head) {
             const int qh = head % HK;
             for (int col = 0; col < S; ++col) {
                 float s[S];
-                for (int r = 0; r < S; ++r) s[r] = st[((size_t) r * HV + head) * S + col];
+                for (int r = 0; r < S; ++r) s[r] = st[((size_t) r * hv + head) * S + col];
                 for (int t = 0; t < n; ++t) {
-                    const float* ht = hl + (size_t) t * C;
-                    const float g = std::exp(gate[((size_t) l * MT + t) * HV + head]);
-                    const float b = beta[((size_t) l * MT + t) * HV + head];
+                    const float* ht = hl + (size_t) t * channels;
+                    const float g = std::exp(gate[((size_t) l * width + t) * hv + head]);
+                    const float b = beta[((size_t) l * width + t) * hv + head];
                     double kv = 0;
                     for (int r = 0; r < S; ++r) kv += (double) s[r] * ht[qk + qh * S + r];
                     const float delta = (float) ((ht[2 * qk + head * S + col] - g * kv) * b);
                     for (int r = 0; r < S; ++r) s[r] = g * s[r] + ht[qk + qh * S + r] * delta;
                 }
-                for (int r = 0; r < S; ++r) st[((size_t) r * HV + head) * S + col] = s[r];
+                for (int r = 0; r < S; ++r) st[((size_t) r * hv + head) * S + col] = s[r];
             }
         }
-        float* hist = st + (size_t) S * HV * S;
-        const float* ql = qkv.data() + (size_t) l * MT * C;
-        for (int c = 0; c < C; ++c) {
+        float* hist = st + (size_t) S * hv * S;
+        const float* ql = qkv.data() + (size_t) l * width * channels;
+        for (int c = 0; c < channels; ++c) {
             float seq[3];
             for (int j = 0; j < 3; ++j) {
                 const int src = n + j;
-                seq[j] = src < 3 ? hist[c * 3 + src] : ql[(size_t) (src - 3) * C + c];
+                seq[j] = src < 3 ? hist[c * 3 + src] : ql[(size_t) (src - 3) * channels + c];
             }
             for (int j = 0; j < 3; ++j) hist[c * 3 + j] = seq[j];
         }
@@ -795,11 +805,7 @@ struct Lazy {
     uint32_t epoch = 0;
 };
 GdnCommitLayers lazy_args(const Lazy& z) {
-    GdnCommitLayers a;
-    a.state = z.g.state; a.h = z.g.h; a.qkv = z.g.qkv; a.gate = z.g.gate; a.beta = z.g.beta;
-    a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
-    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = z.g.nl; a.n_keep = z.commit;
-    return a;
+    return gdn_args(z.g, z.commit);
 }
 void lazy_init(Lazy& z, std::mt19937& rng, int nl) {
     z.g = make_gdn(rng, nl);
@@ -816,6 +822,61 @@ void lazy_begin(Lazy& z, cudaStream_t s) {
     z.h_epoch[0] = (int32_t) ++z.epoch;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gdn_commit_begin(z.ctl, z.d_epoch, z.d_begun, s);
+}
+
+bool wide_commit_tests(cudaStream_t s) {
+    constexpr int W = kVerifySoloMaxT, NL = 3, VH = 32;
+    std::mt19937 rng(157);
+    const auto g = make_gdn(rng, NL, W, VH);
+    int32_t* keep = nullptr;
+    CK(cudaMalloc(&keep, 2 * sizeof(int32_t)));
+    const size_t state = NL * g.state_floats(), bytes = state * sizeof(float);
+    auto reset = [&] { CK(cudaMemcpyAsync(g.state, g.state0, bytes, cudaMemcpyDeviceToDevice, s)); };
+    auto floats = [](const float* p, size_t n) {
+        std::vector<float> h(n);
+        CK(cudaMemcpy(h.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+        return h;
+    };
+    const auto st = floats(g.state0, state);
+    const auto h = floats(g.h, NL * W * g.channels), qkv = floats(g.qkv, NL * W * g.channels);
+    const auto gate = floats(g.gate, NL * W * VH), beta = floats(g.beta, NL * W * VH);
+    bool ok = true;
+    double max_abs = 0.0, max_rel = 0.0;
+    for (int n = 1; n <= W; ++n) {
+        CK(cudaMemcpy(keep, &n, sizeof(n), cudaMemcpyHostToDevice));
+        reset();
+        gdn_new(g, keep, s);
+        CK(cudaStreamSynchronize(s));
+        const auto ref = floats(g.state, state);
+        std::vector<float> cpu;
+        gdn_cpu(st, h, qkv, gate, beta, NL, n, cpu, W, VH);
+        for (size_t i = 0; i < cpu.size(); ++i) {
+            const double delta = std::fabs((double) ref[i] - cpu[i]);
+            max_abs = std::max(max_abs, delta);
+            max_rel = std::max(max_rel, delta / std::max(1.0, std::fabs((double) cpu[i])));
+        }
+        const int32_t halves[] = {std::min(n, MT), std::max(0, n - MT)};
+        CK(cudaMemcpy(keep, halves, sizeof(halves), cudaMemcpyHostToDevice));
+        reset();
+        auto args = gdn_args(g, keep);
+        gdn_commit_layers(args, s, 32, MT);
+        if (n > MT) {
+            args.n_keep = keep + 1;
+            args.h += MT * g.channels;
+            args.qkv += MT * g.channels;
+            args.gate += MT * VH;
+            args.beta += MT * VH;
+            gdn_commit_layers(args, s, 32, MT);
+        }
+        CK(cudaStreamSynchronize(s));
+        const bool match = std::memcmp(floats(g.state, state).data(), ref.data(), bytes) == 0;
+        if (!match) std::printf("wide GDN n_keep=%d: differs from two narrow commits\n", n);
+        ok = ok && match;
+    }
+    std::printf("wide GDN commit 1..%d: GPU bitwise %s, CPU max abs %.9g scaled rel %.9g\n",
+                W, ok ? "match" : "mismatch", max_abs, max_rel);
+    CK(cudaFree(keep));
+    return ok && max_rel < 1e-4;
 }
 // the window's launches: one per layer, layer i's own items first; `go` bit i: launch i takes further items too
 void lazy_pass(Lazy& z, cudaStream_t s, uint32_t go, int blocks) {
@@ -1046,6 +1107,7 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     bool ok = parity(s);
+    if (mode == "--wide") ok = wide_commit_tests(s) && ok;
     if (mode == "--bench") { bench(s); bench_seg(s); contention(s); }
     if (mode == "--finisher") {
         ok = finisher_tests(s) && ok;

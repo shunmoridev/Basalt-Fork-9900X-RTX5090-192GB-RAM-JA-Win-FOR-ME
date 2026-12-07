@@ -187,7 +187,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
             ma.bo = v_.bo_;
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo);
-            ma.in_place = n == 1 && v_.gdn_in_place_;
+            ma.in_place = n == 1 && v_.gdn_in_place_ && v_.solo_max_t() <= kVerifySegMaxT;
             ma.rec_flags = v_.mid_rec_flags_;
             mid_ok = mid_chain_supported(ma);
         }

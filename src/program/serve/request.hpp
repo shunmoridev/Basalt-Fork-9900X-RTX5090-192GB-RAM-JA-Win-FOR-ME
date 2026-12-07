@@ -129,10 +129,15 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    float req_dflash2_chain_conf{};
+    int wide_windows_gt8{};
+    struct Dflash2ChainStats {
+        int offered = 0, b1_rows = 0, b2_rows = 0, b1_acc = 0, b2_acc = 0;
+    } df2_chain_stats;
     struct SemiLossyStats {
         bool enabled = false;
         int relaxed = 0, skipped_blocks = 0, skipped_tokens = 0, catchups = 0;
-        int scope_blocked = 0, guard_blocked = 0;
+        int scope_blocked = 0, guard_blocked = 0, loop_blocked = 0;
         double catchup_ms = 0.0, verify_ms = 0.0, draft_ms = 0.0, target_ms = 0.0;
     } semi_lossy_stats;
     double decode_ms{};

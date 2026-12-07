@@ -82,7 +82,7 @@ void QfnSession::dual_verified(int keep, int rows, bool own, const float* confid
 
 bool QfnSession::dual_keep(const float* rows, const int32_t* picks, int keep, int64_t pos, std::string& err) {
     if (dual_pick_ < 0) return true;   // a prompt read's forced rows are handled by prefill
-    int32_t tokens[basalt::kernels::kVerifySegMaxT];
+    int32_t tokens[basalt::kernels::kVerifySoloMaxT];
     std::copy_n(picks, keep - 1, tokens);
     tokens[keep - 1] = std::exchange(dual_pick_, -1);
     if (e_.mtp.can_defer())
@@ -118,7 +118,7 @@ std::pair<int, int> QfnSession::routed_experts() const {
 
 // a window whose experts the host plans holds at most kVerifyHostMaxT rows (the host dispatch's tables)
 int QfnSession::batch_rows() const {
-    if (e_.solo() || e_.turns) return 0;
+    if (e_.solo() || e_.turns || solo_only()) return 0;
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
@@ -162,7 +162,7 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
         if (result.ok()) stage_dual_context(r);
         return result;
     }
-    if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
+    if (e_.turns || solo_only()) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};

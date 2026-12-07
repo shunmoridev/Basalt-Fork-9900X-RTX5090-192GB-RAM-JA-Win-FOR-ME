@@ -53,7 +53,10 @@ public:
     }
     bool draft_control_token(int32_t id) const override { return id >= e_.o.relax_special_from; }
     int stale_draft_rows() const override;
-    basalt::model::Result draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf, int& n) override;
+    int confident_draft_rows() const override;
+    bool solo_only() const override { return e_.ver.solo_max_t() > basalt::kernels::kVerifySegMaxT; }
+    basalt::model::Result draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf,
+                                     int& n, bool chain) override;
     basalt::model::Result draft_catchup(const basalt::model::PrefillRequest& r) override;
     void draft_catchup_end() override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }

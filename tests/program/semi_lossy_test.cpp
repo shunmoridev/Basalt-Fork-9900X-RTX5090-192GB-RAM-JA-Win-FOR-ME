@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <vector>
 
 using namespace basalt::program;
 
@@ -14,7 +15,7 @@ int main() {
         if (!ok) { std::printf("FAIL: %s\n", name); ++failures; }
     };
     const CommonOptions defaults;
-    check(defaults.semi_lossy_target == 0 && defaults.semi_lossy_conf == 0 &&
+    check(defaults.semi_lossy_target == 0 && defaults.semi_lossy_conf == 0 && defaults.dflash2_chain_conf == 0 &&
           defaults.semi_lossy_max_skip == 0 && defaults.semi_lossy_scope == SemiLossyScope::All, "disabled defaults");
     auto scope = defaults.semi_lossy_scope;
     check(parse_semi_lossy_scope("all", scope) && scope == SemiLossyScope::All, "all scope");
@@ -47,6 +48,26 @@ int main() {
     check(semi_lossy_prefix(std::array<int32_t, 2>{1, 2}, bad_conf, 0.95f, safe) == 0, "invalid confidence");
     check(semi_lossy_prefix(std::array<int32_t, 2>{1, 7}, high, 0.95f, safe) == 1, "control ends the prefix");
     check(semi_lossy_prefix(std::array<int32_t, 2>{1, 8}, high, 0.95f, safe) == 1, "EOS ends the prefix");
+
+    std::vector<int32_t> tail;
+    for (int i = 0; i < 32; ++i) tail.push_back(100 + i % 16);
+    check(!semi_lossy_loop_detected(std::span<const int32_t>(tail).first(31)), "incomplete second RLE span");
+    check(semi_lossy_loop_detected(tail), "synthetic repeated 16-token RLE span");
+    tail.push_back(99);
+    check(!semi_lossy_loop_detected(tail), "the guard clears when the emitted tail changes");
+    constexpr std::array<int32_t, 16> rle_loop = {
+        18412, 18412, 18412, 18412, 18412, 18412, 18412, 18412,
+        18412, 18412, 18412, 18412, 18412, 18412, 18412, 18412,
+    };
+    tail.assign(rle_loop.begin(), rle_loop.end());
+    tail.insert(tail.end(), rle_loop.begin(), rle_loop.end());
+    check(semi_lossy_loop_detected(tail), "write_rs_rle repeated token trace");
+    for (int period : {4, 17, 24}) {
+        tail.clear();
+        for (int i = 0; i < 3 * period; ++i) tail.push_back(i % period);
+        check(!semi_lossy_loop_detected(std::span<const int32_t>(tail).first(2 * period)), "longer run needed");
+        check(semi_lossy_loop_detected(tail), "three consecutive periods");
+    }
 
     for (auto [header, close] : {std::pair{"```python\n", "```\n"}, {"~~~rust\n", "~~~~\t\n"},
                                 {"   ```py\r\n", "   ```\r\n"}, {"````py\n", "````\n"}}) {

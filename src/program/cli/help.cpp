@@ -61,6 +61,7 @@ void usage() {
                  "  --gpu-plan           print the GPU choice as one JSON line and exit (no model needed)\n"
                  "  --mtp-window N       the drafter attends to the last N cells (default 32768; 0 = every cell)\n"
                  "  --semi-lossy-target P    DFlash2 target probability ratio in [0, 1] (0 = off)\n"
+                 "  --dflash2-chain-conf C   with wide solo verify, chain blocks at minimum confidence C in [0, 1] (0 = off)\n"
                  "  --semi-lossy-scope MODE  target relaxation in all, code, code-safe, or code-tools (default all)\n"
                  "  --semi-lossy-conf T      minimum DFlash2 block confidence in [0, 1] (0 = off)\n"
                  "  --semi-lossy-max-skip M  consecutive unverified DFlash2 blocks in [0, 8] (0 = off)\n"
