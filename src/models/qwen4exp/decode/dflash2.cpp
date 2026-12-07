@@ -659,6 +659,20 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
 }
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
+    return draft_at(sess, anchor, pos, pos, s, err);
+}
+
+bool Dflash2Drafter::draft_stale(int sess, int32_t anchor, int64_t pos, int64_t grounded, cudaStream_t s, std::string& err) {
+    if (grounded < 0 || grounded >= pos || !deferred_taps_.empty()) {
+        err = "dflash2: invalid grounded context for a chained draft";
+        return false;
+    }
+    // The scratch block sits directly after the last real tap, omitting the gap from attention.
+    // Its RoPE positions still follow the emitted sequence.
+    return draft_at(sess, anchor, pos, grounded, s, err);
+}
+
+bool Dflash2Drafter::draft_at(int sess, int32_t anchor, int64_t pos, int64_t ring_pos, cudaStream_t s, std::string& err) {
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
@@ -707,17 +721,17 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
         }
         kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3_, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
-                                 pos, s, c_.head_dim, false, cap_);
+                                 ring_pos, s, c_.head_dim, false, cap_);
         kernels::GqaWindowSeg gs;
         gs.k_cache = rg.k;
         gs.v_cache = rg.v;
-        gs.pos0 = pos;
+        gs.pos0 = ring_pos;
         gs.T = B;
-        gs.hi = pos + B;
+        gs.hi = ring_pos + B;
         gs.window = c_.window;
         gs.cap = cap_;
         gs.causal = c_.causal;
-        gs.min_pos = first_context(sess, pos);
+        gs.min_pos = first_context(sess, ring_pos);
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
         wg::pack(ao_, AQ, AQ, B, act_, s);
         {

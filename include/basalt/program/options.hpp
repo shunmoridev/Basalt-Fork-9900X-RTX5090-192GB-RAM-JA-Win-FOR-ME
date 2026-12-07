@@ -37,6 +37,9 @@ struct CommonOptions {
     float top_p = 0.95f;
     float temperature = 1.0f;
     ThinkTemperatures think_temperatures;
+    float semi_lossy_target = 0.0f;
+    float semi_lossy_conf = 0.0f;
+    int semi_lossy_max_skip = 0;
     std::vector<float> standing_logit_bias;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
     std::vector<std::string> native_shards;

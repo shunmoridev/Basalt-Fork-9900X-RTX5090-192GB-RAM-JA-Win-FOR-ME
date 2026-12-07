@@ -12,7 +12,7 @@
 
 namespace basalt::program::serve {
 
-template <class B>
+template <bool SemiLossy, class B>
 Flow Request::decode_loop(B& b) {
     constexpr bool kSpec = B::kSpeculates;
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
@@ -49,6 +49,13 @@ Flow Request::decode_loop(B& b) {
         if (phase_temperature.active() && ppl == nullptr) {
             req_sp.temperature = phase_temperature.temperature();
             req_sp.greedy = req_sp.temperature == 0.0f;
+        }
+        if constexpr (SemiLossy) {
+            if (!first_window && !b.skip_drafts()) {
+                std::printf("ERR %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+            if (runtime_.halted()) { finish = "cancel"; break; }
         }
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
@@ -124,6 +131,8 @@ Flow Request::decode_loop(B& b) {
             if (have_parts) b.window_parts(wp1);   // while the window is still owned: the parts are this thread's own
         }
         const bool paired = TB > 0;
+        if constexpr (SemiLossy)
+            semi_lossy_stats.verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
         if (!ran || b.window_failed()) {
@@ -137,6 +146,12 @@ Flow Request::decode_loop(B& b) {
             if constexpr (kSpec) b.relax_note_forced(a);
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
+            if constexpr (SemiLossy) {
+                if (!first_window && !b.relax_drafts(T, a)) {
+                    std::printf("ERR %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+            }
         }
         const auto cap_phase = [&] {
             if (phase_temperature.active() && ppl == nullptr)
@@ -268,6 +283,8 @@ Flow Request::decode_loop(B& b) {
         bool drafted = true;
         if constexpr (kSpec) {
             drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, will_draft, after_launch);
+            if constexpr (SemiLossy)
+                semi_lossy_stats.draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw2).count();
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();

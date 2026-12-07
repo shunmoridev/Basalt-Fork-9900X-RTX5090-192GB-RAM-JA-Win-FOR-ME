@@ -306,6 +306,16 @@ public:
     virtual void request_drafter_begin() {}
     virtual void request_drafter_end() {}
     virtual void draft_keep_pick(int32_t, bool) {}
+    virtual bool semi_lossy_drafts() const { return false; }
+    virtual bool draft_control_token(int32_t) const { return false; }
+    virtual int stale_draft_rows() const { return 0; }
+    virtual Result draft_stale(int32_t, int64_t, int64_t, int32_t*, float*, int&) {
+        return {Status::NotImplemented, "this session cannot draft from stale context"};
+    }
+    virtual Result draft_catchup(const PrefillRequest&) {
+        return {Status::NotImplemented, "this session cannot catch up its draft context"};
+    }
+    virtual void draft_catchup_end() {}
     virtual bool keeps_inactive_draft_history() const { return false; }
     /// A hook the next draft_begin may run once its kernels are launched, before it waits for them (the engine's commit
     /// bookkeeping and the tokens' output then run in the drafter's shadow); null clears it. The engine runs the hook

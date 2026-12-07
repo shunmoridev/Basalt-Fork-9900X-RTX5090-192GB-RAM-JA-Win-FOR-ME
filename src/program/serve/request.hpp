@@ -52,6 +52,9 @@ protected:
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
+    float req_semi_lossy_target{}, req_semi_lossy_conf{};
+    int req_semi_lossy_max_skip{};
+    bool req_semi_lossy_prefix{};
     int req_ppl{};
     int req_ppl_t{};
     long long req_score{};
@@ -125,6 +128,11 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    struct SemiLossyStats {
+        bool enabled = false;
+        int relaxed = 0, skipped_blocks = 0, skipped_tokens = 0, catchups = 0;
+        double catchup_ms = 0.0, verify_ms = 0.0, draft_ms = 0.0, target_ms = 0.0;
+    } semi_lossy_stats;
     double decode_ms{};
     Clock::time_point d0{};
     int64_t fresh{};
@@ -166,7 +174,7 @@ protected:
     virtual Flow decode() = 0;
     bool leave_in_slot();
     Flow complete();
-    template <class B> Flow decode_loop(B& b);
+    template <bool SemiLossy, class B> Flow decode_loop(B& b);
     virtual bool parse_begin() { return true; }
     virtual float default_relax() const { return 0.0f; }
     // ---- the end of a request

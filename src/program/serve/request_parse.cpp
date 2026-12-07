@@ -1,6 +1,7 @@
 // src/program/serve/request_parse.cpp - request parse operations.
 #include "request.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/program/semi_lossy.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
@@ -50,6 +51,10 @@ Flow Request::parse() {
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
+    req_semi_lossy_target = runtime_.o.semi_lossy_target;
+    req_semi_lossy_conf = runtime_.o.semi_lossy_conf;
+    req_semi_lossy_max_skip = runtime_.o.semi_lossy_max_skip;
+    req_semi_lossy_prefix = false;
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed
     req_ppl = -1;
@@ -97,6 +102,23 @@ Flow Request::parse() {
             else if (key == "sm_c") req_smooth_curve = fv;
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
             else if (key == "relax") req_relax = fv;
+            // A wire override can tune an experiment enabled by the operator.
+            else if (key == "semi_lossy_target" || key == "semi_lossy_conf" || key == "semi_lossy_max_skip" ||
+                     key == "semi_lossy_prefix") {
+                const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);
+                bool valid = true;
+                if (key == "semi_lossy_target" && runtime_.o.semi_lossy_target > 0.0f)
+                    valid = parse_semi_lossy(value, 1.0f, req_semi_lossy_target);
+                else if (runtime_.o.semi_lossy_conf > 0.0f && runtime_.o.semi_lossy_max_skip > 0) {
+                    if (key == "semi_lossy_conf") valid = parse_semi_lossy(value, 1.0f, req_semi_lossy_conf);
+                    if (key == "semi_lossy_max_skip") valid = parse_semi_lossy(value, kSemiLossyMaxSkip, req_semi_lossy_max_skip);
+                    if (key == "semi_lossy_prefix") {
+                        valid = value == "0" || value == "1";
+                        req_semi_lossy_prefix = value == "1";
+                    }
+                }
+                if (!valid) { std::printf("ERR invalid %s\n", key.c_str()); return Flow::next; }
+            }
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);

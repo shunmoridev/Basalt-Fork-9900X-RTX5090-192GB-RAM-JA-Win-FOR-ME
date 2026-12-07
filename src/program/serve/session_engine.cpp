@@ -6,6 +6,7 @@
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
+#include "basalt/program/semi_lossy.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -130,6 +131,10 @@ public:
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
+        if (o.semi_lossy_target > 0.0f || (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0))
+            std::printf("INFO semi_lossy_target=%g semi_lossy_conf=%g semi_lossy_max_skip=%d semi_lossy_dflash2=%d\n",
+                        (double) o.semi_lossy_target, (double) o.semi_lossy_conf, o.semi_lossy_max_skip,
+                        semi_lossy_solo() ? 1 : 0);
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -138,7 +143,7 @@ public:
     void print_info() override {
         // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
         // the solo window), so no request moves between the solo session and a slot
-        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
+        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty() && !semi_lossy_solo();
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
@@ -146,6 +151,10 @@ public:
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
         if (o.prompt_prewarm && o.prompt_cache > 0 && o.batch <= 1) std::printf("INFO prompt_prewarm=1\n");
+    }
+    bool semi_lossy_solo() const {
+        return o.batch <= 1 && (o.semi_lossy_target > 0.0f || (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0)) &&
+               sessions_[0]->semi_lossy_drafts();
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
@@ -1033,6 +1042,117 @@ public:
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
     }
+    bool relax_drafts(int T, int& accepted) {
+        if (req_semi_lossy_target <= 0.0f || tree_acc_ >= 0 || !own_drafts_ || grammar_mutated_) return true;
+        const int end = (int) std::min<int64_t>(T - 1, max_new - produced_n);
+        if (accepted >= end || !draft_token_safe(window[0])) return true;
+        for (int i = 0; i < accepted; ++i)
+            if (!draft_token_safe(outv[(size_t) i])) return true;
+        int stop = accepted;
+        while (stop < end && draft_token_safe(window[(size_t) stop + 1]) && draft_token_safe(outv[(size_t) stop])) ++stop;
+        if (stop == accepted) return true;
+        constexpr int stride = basalt::kernels::kLogprobStride;
+        const int start = accepted;
+        semi_lossy_lp_.resize((size_t) (stop - start) * stride);
+        const auto t0 = Clock::now();
+        const auto res = rt_.session().row_logprobs(start, stop - start, window.data() + start + 1, 1, semi_lossy_lp_.data());
+        semi_lossy_stats.target_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!res.ok()) { runtime_.err = res.message; return false; }
+        for (; accepted < stop; ++accepted) {
+            const size_t i = (size_t) accepted;
+            if (outv[i] == window[i + 1]) continue;
+            const float* lp = semi_lossy_lp_.data() + (size_t) (accepted - start) * stride;
+            if (!semi_lossy_ratio(lp[0], lp[3], target_log_ratio_)) return true;
+            outv[i] = window[i + 1];
+            ++semi_lossy_stats.relaxed;
+        }
+        while (accepted < T - 1 && window[(size_t) accepted + 1] == outv[(size_t) accepted]) ++accepted;
+        return true;
+    }
+    bool skip_drafts() {
+        if (skip_limit_ == 0 || hybrid_drafts_ || n_draft_ == 0) return true;
+        auto& session = rt_.session();
+        const int rows = session.stale_draft_rows();
+        if (rows == 0 || rows != n_draft_ || !draft_token_safe(x)) return true;
+        const auto safe = [this](int32_t id) { return draft_token_safe(id); };
+        const int64_t available = std::min<int64_t>(max_new - produced_n - 1, runtime_.o.max_context - p - 1);
+        const auto confident_rows = [&](int n_skipped) {
+            const int offered = (int) std::min<int64_t>(n_draft_, available - n_skipped);
+            if (offered <= 0) return 0;
+            const int good = semi_lossy_prefix({drafts_.data(), (size_t) offered}, {conf_.data(), (size_t) offered},
+                                               req_semi_lossy_conf, safe);
+            return req_semi_lossy_prefix || good == offered ? good : 0;
+        };
+        int take = confident_rows(0);
+        if (take == 0) return true;
+        if (before_window((int) std::min<int64_t>(available + 1, (int64_t) (skip_limit_ + 1) * rows + 1), p) != 0) {
+            if (!kv_stop.empty()) {
+                kv_stop.clear();
+                return true;
+            }
+            return false;
+        }
+        const auto round0 = Clock::now();
+        const size_t base = consumed.size();
+        int32_t anchor = x;
+        int blocks = 0;
+        int skipped = 0;
+        consumed.push_back(anchor);
+        do {
+            consumed.insert(consumed.end(), drafts_.begin(), drafts_.begin() + take);
+            anchor = consumed.back();
+            ++blocks;
+            skipped += take;
+            if (runtime_.halted()) {
+                consumed.resize(base);
+                return true;
+            }
+            const auto t0 = Clock::now();
+            const auto res = session.draft_stale(anchor, p + skipped, p, drafts_.data(), conf_.data(), n_draft_);
+            semi_lossy_stats.draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (!res.ok()) {
+                consumed.resize(base);
+                runtime_.err = res.message;
+                return false;
+            }
+        } while (blocks < skip_limit_ && (take = confident_rows(skipped)) > 0);
+        basalt::model::PrefillRequest read;
+        read.tokens = consumed.data() + base;
+        read.pos = p;
+        read.n_tokens = read.total_tokens = skipped;
+        const auto t0 = Clock::now();
+        const auto res = session.draft_catchup(read);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!res.ok()) {
+            consumed.resize(base);
+            runtime_.err = res.message;
+            return false;
+        }
+        ++semi_lossy_stats.catchups;
+        semi_lossy_stats.catchup_ms += ms;
+        basalt::log::info("basalt semi-lossy", "catchup_rows=%d catchup_ms=%.3f catchup_at=%lld",
+                          read.n_tokens, ms, (long long) produced_n);
+        semi_lossy_stats.skipped_blocks += blocks;
+        semi_lossy_stats.skipped_tokens += read.n_tokens;
+        draft_offered += read.n_tokens;
+        draft_accepted += read.n_tokens;
+        for (size_t i = base + 1; i < consumed.size(); ++i) {
+            const int32_t tok = consumed[i];
+            std::printf("T %d\n", (int) tok);
+            on_token(tok);
+            basalt::core::progress_beat();
+        }
+        std::fflush(stdout);
+        consumed.pop_back();
+        produced_n += read.n_tokens;
+        draws_ += (uint64_t) read.n_tokens;
+        p += read.n_tokens;
+        x = anchor;
+        runtime_.decode_tokens += read.n_tokens;
+        runtime_.decode_busy_s += std::chrono::duration<double>(Clock::now() - round0).count();
+        runtime_.stats_window(slot_b, read.n_tokens, read.n_tokens, read.n_tokens);
+        return true;
+    }
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
@@ -1151,9 +1271,30 @@ public:
     void decode_end() {}
 
 private:
+    bool draft_token_safe(int32_t id) const {
+        return semi_lossy_token(id, runtime_.token_bytes(id).empty() || rt_.session().draft_control_token(id),
+                                runtime_.o.eos_ids);
+    }
+    float target_log_ratio_ = 0.0f;
+    int skip_limit_ = 0;
+    std::vector<float> semi_lossy_lp_;
+
     Flow prepare_image() override;
     Flow admit_room() override;
-    Flow decode() override { return decode_loop(*this); }
+    Flow decode() override {
+        const bool skip = req_semi_lossy_conf > 0.0f && req_semi_lossy_max_skip > 0 && req_sp.greedy && hist_n == 0;
+        if ((req_semi_lossy_target > 0.0f || skip) && rt_.semi_lossy_solo() &&
+            ppl == nullptr && req_score < 0 && req_logprobs < 0 && !geni && logit_bias().empty() &&
+            (gguard == nullptr || !gguard->on()) && !phase_temperature.active()) {
+            semi_lossy_stats.enabled = true;
+            target_log_ratio_ = req_semi_lossy_target > 0.0f ? std::log(req_semi_lossy_target) : 0.0f;
+            skip_limit_ = skip ? req_semi_lossy_max_skip : 0;
+            const Flow flow = decode_loop<true>(*this);
+            if (skip) rt_.session().draft_catchup_end();
+            return flow;
+        }
+        return decode_loop<false>(*this);
+    }
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
         runtime_.park_keep = slot_source;
