@@ -79,7 +79,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--semi-lossy-scope") {
         if (!program::parse_semi_lossy_scope(args.next("--semi-lossy-scope"), o.semi_lossy_scope)) {
-            basalt::log::error("basalt", "--semi-lossy-scope needs one of all, code, code-safe");
+            basalt::log::error("basalt", "--semi-lossy-scope needs one of all, code, code-safe, code-tools");
             code = 2;
         }
     }

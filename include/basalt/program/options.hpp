@@ -16,7 +16,7 @@
 
 namespace basalt::program {
 
-enum class SemiLossyScope : uint8_t { All, Code, CodeSafe };
+enum class SemiLossyScope : uint8_t { All, Code, CodeSafe, CodeTools };
 
 /// The context of every model without --max-context.
 inline constexpr int64_t kDefaultContext = 8192;

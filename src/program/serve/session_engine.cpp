@@ -174,6 +174,10 @@ public:
             if (id >= 0 && id == scope_tags_[i]) return kCodeExcludedTags[i];
         return scope_bytes(id);
     }
+    bool marked_scope_controls() const { return std::find(scope_tags_.begin(), scope_tags_.end(), -1) == scope_tags_.end(); }
+    bool scope_control(int32_t id) const {
+        return id >= 0 && std::find(scope_tags_.begin(), scope_tags_.end(), id) != scope_tags_.end();
+    }
     uint8_t scope_flags(int32_t id) const {
         return id >= 0 && (size_t) id < guard_flags_.size() ? guard_flags_[(size_t) id] : kNonAscii;
     }
@@ -923,7 +927,7 @@ public:
     void decode_state_begin() {
         draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
-        hybrid_drafts_ = false;
+        hybrid_suffix_start_ = 0;
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
@@ -1068,13 +1072,16 @@ public:
     }
     bool relax_drafts(int T, int& accepted) {
         if (req_semi_lossy_target <= 0.0f || tree_acc_ >= 0 || !own_drafts_ || grammar_mutated_) return true;
-        const int end = (int) std::min<int64_t>(T - 1, max_new - produced_n);
+        const bool tools = req_semi_lossy_scope == SemiLossyScope::CodeTools;
+        int end = (int) std::min<int64_t>(T - 1, max_new - produced_n);
+        // A neural window can also carry a suffix continuation. Only its neural rows may be relaxed.
+        if (tools && hybrid_suffix_start_ > 0) end = std::min(end, hybrid_suffix_start_);
         if (accepted >= end) return true;
         int stop = accepted;
         int* blocked = nullptr;
         if (code_scope_) {
             CodeScopeTracker trial = *code_scope_;
-            const auto text = [this](int32_t id) { return rt_.scope_text(id); };
+            const auto text = [this](int32_t id) { return scope_token(id); };
             if (!trial.advance_verified_prefix({outv.data(), (size_t) accepted}, runtime_.o.eos_ids, text)) return true;
             int last_mismatch = accepted - 1;
             for (; stop < end; ++stop) {
@@ -1099,12 +1106,12 @@ public:
                         break;
                     }
                     auto target_trial = trial;
-                    if (!target_trial.consume(rt_.scope_text(target))) {
+                    if (!target_trial.consume(text(target))) {
                         blocked = &semi_lossy_stats.scope_blocked;
                         break;
                     }
                 }
-                if (!trial.consume(rt_.scope_text(draft))) {
+                if (!trial.consume(text(draft))) {
                     if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
                     break;
                 }
@@ -1133,20 +1140,24 @@ public:
             if (outv[i] == window[i + 1]) continue;
             const float* lp = semi_lossy_lp_.data() + (size_t) (accepted - start) * stride;
             if (!semi_lossy_ratio(lp[0], lp[3], target_log_ratio_)) return true;
-            if (code_scope_) {
-                rt_.session().draft_keep_relaxed(accepted, window[i + 1]);
-                if (draft_log_ != nullptr)
-                    std::fprintf(draft_log_, "L %lld %d %d\n", (long long) (produced_n + accepted), outv[i], window[i + 1]);
-            }
+            if (tools) pending_relaxations_.push_back({accepted, outv[i]});
+            else note_relaxation(accepted, outv[i], window[i + 1]);
             outv[i] = window[i + 1];
-            ++semi_lossy_stats.relaxed;
         }
         while (accepted < T - 1 && window[(size_t) accepted + 1] == outv[(size_t) accepted]) ++accepted;
         if (blocked) ++*blocked;
         return true;
     }
+    void finish_relaxation(int emit_a) {
+        // Grammar can redraw an earlier pick and discard the rest of the window. Count and retain final picks only.
+        for (const auto& pick : pending_relaxations_) {
+            const auto draft = window[(size_t) pick.row + 1];
+            if (pick.row <= emit_a && outv[(size_t) pick.row] == draft) note_relaxation(pick.row, pick.target, draft);
+        }
+        pending_relaxations_.clear();
+    }
     bool skip_drafts() {
-        if (skip_limit_ == 0 || hybrid_drafts_ || n_draft_ == 0) return true;
+        if (skip_limit_ == 0 || hybrid_suffix_start_ > 0 || n_draft_ == 0) return true;
         auto& session = rt_.session();
         const int rows = session.stale_draft_rows();
         if (rows == 0 || rows != n_draft_ || !draft_token_safe(x)) return true;
@@ -1263,14 +1274,14 @@ public:
         if (shadow_) shadow_->emit(tok);
     }
     void on_semi_lossy_token(int32_t tok) {
-        if (code_scope_) code_scope_->consume(rt_.scope_text(tok));
+        if (code_scope_) code_scope_->consume(scope_token(tok));
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
     bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
-        hybrid_drafts_ = false;
+        hybrid_suffix_start_ = 0;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0 && !rt_.session().keeps_inactive_draft_history()) {
@@ -1313,20 +1324,23 @@ public:
                 if (ext > 0 && tail_match >= 6) {
                     const float q = (float) rt_.policy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
+                    hybrid_suffix_start_ = n_draft_;
                     n_draft_ += ext;
-                    hybrid_drafts_ = true;
                 }
             }
         }
         return true;
     }
     bool draft_fatal() const { return false; }
-    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
+    void window_timing(int T, int a, bool from_sfx, bool from_grammar, Clock::time_point round0, Clock::time_point tw0,
+                       Clock::time_point tw1, Clock::time_point) {
         if (draft_log_ == nullptr) return;
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
+        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx || from_grammar ? 1 : 0,
+                     msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
+        if (from_sfx) std::fprintf(draft_log_, "S %d %d %d\n", T, a, from_grammar ? 1 : 0);
     }
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
@@ -1350,6 +1364,18 @@ public:
     void decode_end() {}
 
 private:
+    CodeScopeTracker::Token scope_token(int32_t id) const {
+        return {rt_.scope_text(id), req_semi_lossy_scope == SemiLossyScope::CodeTools && rt_.scope_control(id)};
+    }
+    void note_relaxation(int row, int32_t target, int32_t draft) {
+        if (code_scope_) {
+            rt_.session().draft_keep_relaxed(row, draft);
+            if (draft_log_ != nullptr)
+                std::fprintf(draft_log_, "L %lld %d %d\n", (long long) (produced_n + row), target, draft);
+        }
+        ++semi_lossy_stats.relaxed;
+    }
+
     bool draft_token_safe(int32_t id) const {
         return semi_lossy_token(id, runtime_.token_bytes(id).empty() || rt_.session().draft_control_token(id),
                                 runtime_.o.eos_ids);
@@ -1358,6 +1384,8 @@ private:
     int skip_limit_ = 0;
     std::vector<float> semi_lossy_lp_;
     std::optional<CodeScopeTracker> code_scope_;
+    struct RelaxedPick { int row; int32_t target; };
+    std::vector<RelaxedPick> pending_relaxations_;
 
     Flow prepare_image() override;
     Flow admit_room() override;
@@ -1371,17 +1399,21 @@ private:
                                     : rt_.session().semi_lossy_drafts());
         if ((target || skip) && rt_.semi_lossy_solo() &&
             ppl == nullptr && req_score < 0 && req_logprobs < 0 && !geni && logit_bias().empty() &&
-            (gguard == nullptr || !gguard->on()) && !phase_temperature.active()) {
+            (gguard == nullptr || !gguard->on() || req_semi_lossy_scope == SemiLossyScope::CodeTools) &&
+            !phase_temperature.active()) {
             semi_lossy_stats.enabled = true;
             target_log_ratio_ = target ? std::log(req_semi_lossy_target) : 0.0f;
             skip_limit_ = skip ? req_semi_lossy_max_skip : 0;
             if (scoped) {
-                code_scope_.emplace();
+                code_scope_.emplace(req_semi_lossy_scope, rt_.marked_scope_controls());
                 const size_t prompt = ids32.size() - (size_t) reply_drawn();
                 size_t tail = prompt;
                 while (tail && ids32[tail - 1] != runtime_.o.turn_token &&
                        std::find(runtime_.o.eos_ids.begin(), runtime_.o.eos_ids.end(), ids32[tail - 1]) == runtime_.o.eos_ids.end()) --tail;
-                for (size_t i = tail; i < prompt; ++i) code_scope_->prompt(rt_.scope_text(ids32[i]));
+                for (size_t i = tail; i < prompt; ++i) {
+                    const auto tok = scope_token(ids32[i]);
+                    code_scope_->prompt(tok.bytes, tok.control);
+                }
                 for (size_t i = prompt; i < ids32.size(); ++i) on_semi_lossy_token(ids32[i]);
             }
             const Flow flow = decode_loop<true>(*this);
@@ -1497,7 +1529,7 @@ private:
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
-    bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    int hybrid_suffix_start_ = 0;   // the number of neural drafts when a suffix continuation follows them
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     std::optional<basalt::spec::ThinkShadow> shadow_;
