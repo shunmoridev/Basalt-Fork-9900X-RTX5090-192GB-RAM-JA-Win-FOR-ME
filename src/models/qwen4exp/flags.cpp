@@ -77,6 +77,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             code = 2;
         }
     }
+    else if (a == "--semi-lossy-scope") {
+        if (!program::parse_semi_lossy_scope(args.next("--semi-lossy-scope"), o.semi_lossy_scope)) {
+            basalt::log::error("basalt", "--semi-lossy-scope needs one of all, code, code-safe");
+            code = 2;
+        }
+    }
     else if (a == "--mtp-q4-head") o.mtp_q4_head = args.next("--mtp-q4-head");
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }

@@ -16,6 +16,8 @@
 
 namespace basalt::program {
 
+enum class SemiLossyScope : uint8_t { All, Code, CodeSafe };
+
 /// The context of every model without --max-context.
 inline constexpr int64_t kDefaultContext = 8192;
 
@@ -38,6 +40,7 @@ struct CommonOptions {
     float temperature = 1.0f;
     ThinkTemperatures think_temperatures;
     float semi_lossy_target = 0.0f;
+    SemiLossyScope semi_lossy_scope = SemiLossyScope::All;
     float semi_lossy_conf = 0.0f;
     int semi_lossy_max_skip = 0;
     std::vector<float> standing_logit_bias;

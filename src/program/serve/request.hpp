@@ -53,6 +53,7 @@ protected:
     int req_cvec{};
     float req_relax{};
     float req_semi_lossy_target{}, req_semi_lossy_conf{};
+    SemiLossyScope req_semi_lossy_scope{};
     int req_semi_lossy_max_skip{};
     bool req_semi_lossy_prefix{};
     int req_ppl{};
@@ -131,6 +132,7 @@ protected:
     struct SemiLossyStats {
         bool enabled = false;
         int relaxed = 0, skipped_blocks = 0, skipped_tokens = 0, catchups = 0;
+        int scope_blocked = 0, guard_blocked = 0;
         double catchup_ms = 0.0, verify_ms = 0.0, draft_ms = 0.0, target_ms = 0.0;
     } semi_lossy_stats;
     double decode_ms{};

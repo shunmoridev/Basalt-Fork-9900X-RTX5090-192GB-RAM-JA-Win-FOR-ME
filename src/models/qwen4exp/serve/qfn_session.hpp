@@ -43,6 +43,14 @@ public:
     bool keeps_inactive_draft_history() const override { return e_.dual_on(); }
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     bool semi_lossy_drafts() const override { return e_.df_on && !e_.dual_on(); }
+    bool scoped_semi_lossy_drafts() const override { return e_.df_on; }
+    void draft_keep_relaxed(int row, int32_t id) override {
+        if (e_.dual_on()) e_.solo_out[row] = id;
+    }
+    int32_t draft_target_argmax(int row) const override {
+        const int32_t* top = e_.ver.top_ids();
+        return top ? top[row * basalt::core::Verifier::kTopIds] : -1;
+    }
     bool draft_control_token(int32_t id) const override { return id >= e_.o.relax_special_from; }
     int stale_draft_rows() const override;
     basalt::model::Result draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf, int& n) override;

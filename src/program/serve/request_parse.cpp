@@ -52,6 +52,7 @@ Flow Request::parse() {
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     req_semi_lossy_target = runtime_.o.semi_lossy_target;
+    req_semi_lossy_scope = runtime_.o.semi_lossy_scope;
     req_semi_lossy_conf = runtime_.o.semi_lossy_conf;
     req_semi_lossy_max_skip = runtime_.o.semi_lossy_max_skip;
     req_semi_lossy_prefix = false;
@@ -104,11 +105,13 @@ Flow Request::parse() {
             else if (key == "relax") req_relax = fv;
             // A wire override can tune an experiment enabled by the operator.
             else if (key == "semi_lossy_target" || key == "semi_lossy_conf" || key == "semi_lossy_max_skip" ||
-                     key == "semi_lossy_prefix") {
+                     key == "semi_lossy_prefix" || key == "semi_lossy_scope") {
                 const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);
                 bool valid = true;
                 if (key == "semi_lossy_target" && runtime_.o.semi_lossy_target > 0.0f)
                     valid = parse_semi_lossy(value, 1.0f, req_semi_lossy_target);
+                else if (key == "semi_lossy_scope" && runtime_.o.semi_lossy_target > 0.0f)
+                    valid = parse_semi_lossy_scope(value, req_semi_lossy_scope);
                 else if (runtime_.o.semi_lossy_conf > 0.0f && runtime_.o.semi_lossy_max_skip > 0) {
                     if (key == "semi_lossy_conf") valid = parse_semi_lossy(value, 1.0f, req_semi_lossy_conf);
                     if (key == "semi_lossy_max_skip") valid = parse_semi_lossy(value, kSemiLossyMaxSkip, req_semi_lossy_max_skip);

@@ -120,9 +120,10 @@ Flow Request::complete() {
             std::snprintf(extra, sizeof extra,
                           " semi_lossy_relaxed=%d semi_lossy_skipped_blocks=%d semi_lossy_skipped_toks=%d"
                           " semi_lossy_catchups=%d semi_lossy_catchup_ms=%.3f semi_lossy_verify_ms=%.3f"
-                          " semi_lossy_draft_ms=%.3f semi_lossy_target_ms=%.3f",
+                          " semi_lossy_draft_ms=%.3f semi_lossy_target_ms=%.3f"
+                          " semi_lossy_scope_blocked=%d semi_lossy_guard_blocked=%d",
                           s.relaxed, s.skipped_blocks, s.skipped_tokens, s.catchups, s.catchup_ms,
-                          s.verify_ms, s.draft_ms, s.target_ms);
+                          s.verify_ms, s.draft_ms, s.target_ms, s.scope_blocked, s.guard_blocked);
         }
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld%s\n",
                     (long long) produced_n,

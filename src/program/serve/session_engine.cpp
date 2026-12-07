@@ -120,6 +120,16 @@ public:
         return "quant=" + quant + " gpus=" + ids + " ";
     }
     int init_after_input() override {
+        if (o.semi_lossy_target > 0.0f && text_tokenizer_note.empty()) {
+            guard_flags_.resize((size_t) n_vocab);
+            for (int32_t id = 0; id < n_vocab; ++id) {
+                const auto bytes = scope_bytes(id);
+                guard_flags_[(size_t) id] = token_guard_flags(bytes);
+                if ((size_t) id >= text_tokenizer.vocab_size() || !text_tokenizer.is_special(id)) continue;
+                for (size_t tag = 0; tag < kCodeExcludedTags.size(); ++tag)
+                    if (bytes == kCodeExcludedTags[tag]) scope_tags_[tag] = id;
+            }
+        }
         if (!reserve_checkpoints()) return 1;
         for (auto& s : sessions_)
             if (const basalt::model::Result r = s->prepare(); !r.ok()) {
@@ -153,9 +163,21 @@ public:
         if (o.prompt_prewarm && o.prompt_cache > 0 && o.batch <= 1) std::printf("INFO prompt_prewarm=1\n");
     }
     bool semi_lossy_solo() const {
-        return o.batch <= 1 && (o.semi_lossy_target > 0.0f || (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0)) &&
-               sessions_[0]->semi_lossy_drafts();
+        return o.batch <= 1 && ((o.semi_lossy_target > 0.0f && sessions_[0]->scoped_semi_lossy_drafts()) ||
+                               (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0 && sessions_[0]->semi_lossy_drafts()));
     }
+    std::string_view scope_bytes(int32_t id) const {
+        return id >= 0 && (size_t) id < text_tokenizer.vocab_size() ? std::string_view(text_tokenizer.token_bytes(id)) : std::string_view{};
+    }
+    std::string_view scope_text(int32_t id) const {
+        for (size_t i = 0; i < scope_tags_.size(); ++i)
+            if (id >= 0 && id == scope_tags_[i]) return kCodeExcludedTags[i];
+        return scope_bytes(id);
+    }
+    uint8_t scope_flags(int32_t id) const {
+        return id >= 0 && (size_t) id < guard_flags_.size() ? guard_flags_[(size_t) id] : kNonAscii;
+    }
+    bool scoped_semi_lossy_ready() const { return !guard_flags_.empty(); }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
@@ -875,6 +897,8 @@ private:
     }
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
+    std::vector<uint8_t> guard_flags_;
+    std::array<int32_t, kCodeExcludedTags.size()> scope_tags_ = {-1, -1, -1, -1};
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
@@ -1045,12 +1069,58 @@ public:
     bool relax_drafts(int T, int& accepted) {
         if (req_semi_lossy_target <= 0.0f || tree_acc_ >= 0 || !own_drafts_ || grammar_mutated_) return true;
         const int end = (int) std::min<int64_t>(T - 1, max_new - produced_n);
-        if (accepted >= end || !draft_token_safe(window[0])) return true;
-        for (int i = 0; i < accepted; ++i)
-            if (!draft_token_safe(outv[(size_t) i])) return true;
+        if (accepted >= end) return true;
         int stop = accepted;
-        while (stop < end && draft_token_safe(window[(size_t) stop + 1]) && draft_token_safe(outv[(size_t) stop])) ++stop;
-        if (stop == accepted) return true;
+        int* blocked = nullptr;
+        if (code_scope_) {
+            CodeScopeTracker trial = *code_scope_;
+            const auto text = [this](int32_t id) { return rt_.scope_text(id); };
+            if (!trial.advance_verified_prefix({outv.data(), (size_t) accepted}, runtime_.o.eos_ids, text)) return true;
+            int last_mismatch = accepted - 1;
+            for (; stop < end; ++stop) {
+                const int32_t target = outv[(size_t) stop], draft = window[(size_t) stop + 1];
+                const bool mismatch = target != draft;
+                if (!trial.in_code()) {
+                    if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
+                    break;
+                }
+                if (!draft_token_safe(target) || !draft_token_safe(draft)) {
+                    if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
+                    break;
+                }
+                if (mismatch) {
+                    uint8_t target_flags = rt_.scope_flags(target);
+                    if (req_semi_lossy_scope == SemiLossyScope::CodeSafe && !req_sp.greedy && req_sp.temperature > 0.0f) {
+                        // The draw and the argmax can differ. A wide sampler has no retained host argmax.
+                        target_flags |= rt_.scope_flags(rt_.session().draft_target_argmax(stop));
+                    }
+                    if (scoped_guard_blocks(req_semi_lossy_scope, target_flags, rt_.scope_flags(draft))) {
+                        blocked = &semi_lossy_stats.guard_blocked;
+                        break;
+                    }
+                    auto target_trial = trial;
+                    if (!target_trial.consume(rt_.scope_text(target))) {
+                        blocked = &semi_lossy_stats.scope_blocked;
+                        break;
+                    }
+                }
+                if (!trial.consume(rt_.scope_text(draft))) {
+                    if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
+                    break;
+                }
+                if (mismatch) last_mismatch = stop;
+            }
+            stop = last_mismatch + 1;
+        } else {
+            if (!draft_token_safe(window[0])) return true;
+            for (int i = 0; i < accepted; ++i)
+                if (!draft_token_safe(outv[(size_t) i])) return true;
+            while (stop < end && draft_token_safe(window[(size_t) stop + 1]) && draft_token_safe(outv[(size_t) stop])) ++stop;
+        }
+        if (stop == accepted) {
+            if (blocked) ++*blocked;
+            return true;
+        }
         constexpr int stride = basalt::kernels::kLogprobStride;
         const int start = accepted;
         semi_lossy_lp_.resize((size_t) (stop - start) * stride);
@@ -1063,10 +1133,16 @@ public:
             if (outv[i] == window[i + 1]) continue;
             const float* lp = semi_lossy_lp_.data() + (size_t) (accepted - start) * stride;
             if (!semi_lossy_ratio(lp[0], lp[3], target_log_ratio_)) return true;
+            if (code_scope_) {
+                rt_.session().draft_keep_relaxed(accepted, window[i + 1]);
+                if (draft_log_ != nullptr)
+                    std::fprintf(draft_log_, "L %lld %d %d\n", (long long) (produced_n + accepted), outv[i], window[i + 1]);
+            }
             outv[i] = window[i + 1];
             ++semi_lossy_stats.relaxed;
         }
         while (accepted < T - 1 && window[(size_t) accepted + 1] == outv[(size_t) accepted]) ++accepted;
+        if (blocked) ++*blocked;
         return true;
     }
     bool skip_drafts() {
@@ -1186,6 +1262,9 @@ public:
         if (rt_.sfx) rt_.sfx->append(tok);
         if (shadow_) shadow_->emit(tok);
     }
+    void on_semi_lossy_token(int32_t tok) {
+        if (code_scope_) code_scope_->consume(rt_.scope_text(tok));
+    }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
@@ -1278,18 +1357,35 @@ private:
     float target_log_ratio_ = 0.0f;
     int skip_limit_ = 0;
     std::vector<float> semi_lossy_lp_;
+    std::optional<CodeScopeTracker> code_scope_;
 
     Flow prepare_image() override;
     Flow admit_room() override;
     Flow decode() override {
-        const bool skip = req_semi_lossy_conf > 0.0f && req_semi_lossy_max_skip > 0 && req_sp.greedy && hist_n == 0;
-        if ((req_semi_lossy_target > 0.0f || skip) && rt_.semi_lossy_solo() &&
+        if (req_semi_lossy_target <= 0.0f && req_semi_lossy_conf <= 0.0f) return decode_loop<false>(*this);
+        const bool scoped = req_semi_lossy_scope != SemiLossyScope::All;
+        const bool skip = !scoped && req_semi_lossy_conf > 0.0f && req_semi_lossy_max_skip > 0 && req_sp.greedy && hist_n == 0 &&
+                          rt_.session().semi_lossy_drafts();
+        const bool target = req_semi_lossy_target > 0.0f &&
+                            (scoped ? rt_.scoped_semi_lossy_ready() && rt_.session().scoped_semi_lossy_drafts()
+                                    : rt_.session().semi_lossy_drafts());
+        if ((target || skip) && rt_.semi_lossy_solo() &&
             ppl == nullptr && req_score < 0 && req_logprobs < 0 && !geni && logit_bias().empty() &&
             (gguard == nullptr || !gguard->on()) && !phase_temperature.active()) {
             semi_lossy_stats.enabled = true;
-            target_log_ratio_ = req_semi_lossy_target > 0.0f ? std::log(req_semi_lossy_target) : 0.0f;
+            target_log_ratio_ = target ? std::log(req_semi_lossy_target) : 0.0f;
             skip_limit_ = skip ? req_semi_lossy_max_skip : 0;
+            if (scoped) {
+                code_scope_.emplace();
+                const size_t prompt = ids32.size() - (size_t) reply_drawn();
+                size_t tail = prompt;
+                while (tail && ids32[tail - 1] != runtime_.o.turn_token &&
+                       std::find(runtime_.o.eos_ids.begin(), runtime_.o.eos_ids.end(), ids32[tail - 1]) == runtime_.o.eos_ids.end()) --tail;
+                for (size_t i = tail; i < prompt; ++i) code_scope_->prompt(rt_.scope_text(ids32[i]));
+                for (size_t i = prompt; i < ids32.size(); ++i) on_semi_lossy_token(ids32[i]);
+            }
             const Flow flow = decode_loop<true>(*this);
+            if (code_scope_ && draft_log_ != nullptr) std::fflush(draft_log_);
             if (skip) rt_.session().draft_catchup_end();
             return flow;
         }
