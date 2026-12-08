@@ -512,7 +512,7 @@ public:
     }
     // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
     // no room in it.
-    bool park_current(size_t held, int64_t kept) override {
+    bool park_current(size_t held, int64_t kept, const std::function<bool(const ConvCheckpoint&)>& stays) override {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
@@ -536,13 +536,26 @@ public:
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
+        if (!capture(image, live, live_imgs, {}, cvec_cached, err)) {
             if (!state_refused) return false;
             // not a failure of the request: the conversation is read again if it comes back
             note_state_refused("parking a conversation", err);
             err.clear();
             return true;
         }
+        // the checkpoints in their order: a copy of each the session keeps, and the others themselves (a copy of a
+        // checkpoint's running state is tens of MB of host memcpy on the request's path)
+        image.checkpoints.reserve(checks.size());
+        std::vector<ConvCheckpoint> kept_checks;
+        for (ConvCheckpoint& c : checks) {
+            if (!stays || stays(c)) {
+                image.checkpoints.push_back(c);
+                kept_checks.push_back(std::move(c));
+            } else {
+                image.checkpoints.push_back(std::move(c));
+            }
+        }
+        checks = std::move(kept_checks);
         (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
         report_conversations();
         for (auto& s : conversations->take_spilled())

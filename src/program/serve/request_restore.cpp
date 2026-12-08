@@ -307,8 +307,14 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
+    // a checkpoint this request drops below (past `resume` or off this prompt's path; all of them when another
+    // conversation comes in) goes to the parked copy instead of being copied there
+    const auto stays = [&](const ConvCheckpoint& c) {
+        return !incoming && (int64_t) c.ids.size() <= resume && starts_with(c.ids, c.imgs);
+    };
     if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume,
+                               slot_source >= 0 ? std::function<bool(const ConvCheckpoint&)>() : stays)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
