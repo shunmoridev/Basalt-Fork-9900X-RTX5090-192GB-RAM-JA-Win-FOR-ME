@@ -135,7 +135,9 @@ public:
     void parking_admitted();
     /// capture_admit, then refuse_parking or parking_admitted by its verdict.
     bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
-    virtual bool park_current(size_t held, int64_t kept) = 0;
+    /// Parks the outgoing conversation with its checkpoints. One that `stays` refuses leaves the session for the parked copy
+    /// (moved, not copied): for a checkpoint the request drops right after anyway. Null: every checkpoint stays.
+    virtual bool park_current(size_t held, int64_t kept, const std::function<bool(const ConvCheckpoint&)>& stays) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
