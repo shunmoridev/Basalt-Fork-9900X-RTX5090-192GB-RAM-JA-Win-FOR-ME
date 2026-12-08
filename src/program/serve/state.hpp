@@ -338,6 +338,7 @@ public:
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
+    std::atomic<bool> reader_done_{};   // the reader thread has left its loop
     std::mutex in_mu{};
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
