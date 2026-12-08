@@ -305,18 +305,17 @@ int Runtime::init_protocol() {
     // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
     // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
     reader_stop_.store(false);
+    reader_done_.store(false);
     reader_ = std::thread([&] {
         // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
         // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
         // std::exit) would hang in exit(), and the server would wait for it forever
         std::string l, buf;
         char chunk[4096];
-        // the next bytes of stdin, waited for in slices so that the runtime's end stops this thread before its state
-        // goes; -2 when it has
+        // the next bytes of stdin as soon as they come; -2 once the runtime's end has stopped this thread (before its
+        // state goes)
         auto read_some = [&]() -> std::ptrdiff_t {
-            while (!basalt::platform::pipe_wait_readable(0, 100))
-                if (reader_stop_.load()) return -2;
-            return (std::ptrdiff_t) basalt::platform::pipe_read(0, chunk, sizeof chunk);
+            return (std::ptrdiff_t) basalt::platform::pipe_read_stoppable(0, chunk, sizeof chunk, reader_stop_);
         };
         auto getline_fd = [&](std::string& out) -> bool {
             for (;;) {
@@ -477,9 +476,12 @@ int Runtime::init_protocol() {
         }
         stdin_lost.store(true);
         stop_req.store(true);
-        std::lock_guard<std::mutex> lk(in_mu);
-        in_eof = true;
-        in_cv.notify_one();
+        {
+            std::lock_guard<std::mutex> lk(in_mu);
+            in_eof = true;
+            in_cv.notify_one();
+        }
+        reader_done_.store(true);
     });
 
     // a request also stops when the RAM guard judges the RAM critical; `ram_stop` keeps that it did, so the request
