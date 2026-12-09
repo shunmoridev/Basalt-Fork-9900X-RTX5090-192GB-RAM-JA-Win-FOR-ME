@@ -187,6 +187,19 @@ void set_stdio_binary() {
     _setmode(_fileno(stderr), _O_BINARY);
 }
 
+std::FILE* take_stdout_for_replies() {
+    set_stdio_binary();
+    std::fflush(stdout);
+    const int fd = _dup(_fileno(stdout));
+    if (fd < 0) return nullptr;
+    _setmode(fd, _O_BINARY);   // The duplicate has its own mode and must preserve LF bytes.
+    if (_dup2(2, _fileno(stdout)) != 0) {
+        _close(fd);
+        return nullptr;
+    }
+    return _fdopen(fd, "wb");
+}
+
 std::string meminfo_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
@@ -244,6 +257,17 @@ bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 
 void set_stdio_binary() {}
+
+std::FILE* take_stdout_for_replies() {
+    std::fflush(stdout);
+    const int fd = dup(STDOUT_FILENO);
+    if (fd < 0) return nullptr;
+    if (dup2(2, STDOUT_FILENO) < 0) {
+        close(fd);
+        return nullptr;
+    }
+    return fdopen(fd, "wb");
+}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }

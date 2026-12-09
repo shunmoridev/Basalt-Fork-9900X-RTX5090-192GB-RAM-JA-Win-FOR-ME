@@ -1,11 +1,12 @@
 // src/dense/forward.cpp - the layer loop of a decode window and of a prompt chunk, and the drafter's passes.
 #include "internal.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include <stdexcept>
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -329,6 +330,39 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
+// Expert placement must preserve the main GPU's product kernel and combine order.
+const unsigned long long* stage_routes(Model& m, MoeScratch& ms, int layer, int pairs, size_t blob, cudaStream_t s) {
+    auto checked = [](cudaError_t status) {
+        if (status != cudaSuccess) throw std::runtime_error(std::string("expert staging: ") + cudaGetErrorString(status));
+    };
+    checked(cudaMemcpyAsync(ms.route_ids.data(), ms.idx, pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+    checked(cudaStreamSynchronize(s));
+    std::fill(ms.host_table.begin(), ms.host_table.end(), 0);
+    size_t used = 0;
+    auto& tier = *m.o.expert_tier;
+    for (int i = 0; i < pairs; ++i) {
+        const int e = ms.route_ids[i];
+        auto& address = ms.host_table.at((size_t) e);
+        if (address) continue;
+        const auto home = tier.locate(layer, e);
+        const uint8_t* ptr = home.dev;
+        if (!ptr) {
+            uint8_t* dst = ms.staged + used++ * blob;
+            if (home.peer) checked(cudaMemcpyPeerAsync(dst, m.dev, home.peer, tier.peer_for(layer)->device(), blob, s));
+            else {
+                const auto* src = tier.host_blob(layer, e);
+                if (!src) throw std::runtime_error("expert staging: missing host blob");
+                checked(cudaMemcpyAsync(dst, src, blob, cudaMemcpyHostToDevice, s));
+            }
+            ptr = dst;
+        }
+        address = (uintptr_t) ptr;
+    }
+    checked(cudaMemcpyAsync(ms.staged_table, ms.host_table.data(), ms.host_table.size() * sizeof(unsigned long long),
+                            cudaMemcpyHostToDevice, s));
+    return ms.staged_table;
+}
+
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
@@ -341,13 +375,17 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    // Per-expert NVFP4 scales require one row per token-expert pair, even for prompt chunks using the decode kernels.
+    const bool qat = L.act_gu != nullptr;
+    const int tile = moe_tile_rows(K, qat);
+    for (int t0 = 0; t0 < T; t0 += tile) {
+        const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
-        if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
+        if (chunk && !L.router_bias) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
-        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s, L.router_bias);
+        const auto* blobs = L.tier_layer < 0 ? L.expert_blobs : stage_routes(m, ms, L.tier_layer, n * K, ex.blob, s);
+        if (chunk && !qat) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
@@ -355,6 +393,7 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;
             p.base = L.experts;
+            if (L.tier_layer >= 0) p.blobs = blobs;
             p.stride = ex.blob;
             p.blk_off = ms.blk_off;
             p.blocks = fp4::max_blocks(pairs, E);
@@ -391,9 +430,16 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
-            const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
+            kernels::moe_plan(ms.idx, n, K, E, blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
+            if (qat) {   // y is free for per-pair inputs until down_tile.
+                kernels::moe::fake_quant_pairs(x, ms.idx, n * K, K, H, L.act_gu, ms.y, s);
+                tp.tok = ms.dst;
+                kernels::moe::gate_up_tile(ex, tp, ms.y, n * K, ms.xh, ms.h16, s);
+                kernels::moe::fake_quant_h(ms.h16, ms.dst, ms.idx, n * K, F, L.act_down, s);
+            } else {
+                kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
+            }
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
@@ -415,7 +461,12 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
             prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
+        try {
+            moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
+        } catch (...) {
+            cudaStreamWaitEvent(s, m.ffn_join, 0);
+            throw;
+        }
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
@@ -807,14 +858,19 @@ void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t 
 
 // The window's work on the device, all of it from device inputs (tokens, positions, rows, first cell), so it can be
 // captured once per row count and replayed at any position.
-void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr) {
+void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr,
+                 const float* input_row = nullptr, float* final_hidden = nullptr) {
     const Geometry& g = m.g;
     const Weights& w = m.wd;
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
-    if (m.lb == 0) embed_rows(m, b.tok, T, s);
+    if (input_row) {
+        if (cudaMemcpyAsync(b.tmp, input_row, (size_t) H * sizeof(float), cudaMemcpyHostToDevice, s) != cudaSuccess)
+            throw std::runtime_error("embedding step input copy failed");
+        kernels::to_bf16(b.tmp, b.x, H, s);
+    } else if (m.lb == 0) embed_rows(m, b.tok, T, s);
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
@@ -827,8 +883,10 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         win_ffn(m, L, T, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
-    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
+    const bool need_xn = final_hidden || st.hid != nullptr || !on_wg(w.head.type);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
+    if (final_hidden && cudaMemcpyAsync(final_hidden, b.xn, (size_t) H * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        throw std::runtime_error("embedding step hidden copy failed");
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
 }
 
@@ -839,7 +897,8 @@ namespace {
 // One card's window: its inputs uploaded, then its graph for T rows (the first window of T rows runs as launched, then is
 // captured for the next ones).  `tokens` null: the card takes its rows from the other (a split's second card).
 bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                   std::string& err, const kernels::DraftTree* tree = nullptr) {
+                   std::string& err, const kernels::DraftTree* tree = nullptr,
+                   const float* input_row = nullptr, float* final_hidden = nullptr) {
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     auto cuda_fail = [&](const char* what, cudaError_t e) {
@@ -857,6 +916,10 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
+    if (final_hidden || m.o.expert_tier) {
+        window_body(m, st, T, pos, tree, input_row, final_hidden);
+        return cuda_ok("dense window", err);
+    }
     cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
@@ -900,14 +963,18 @@ void lower_flags(SplitHand& h) {
 }  // namespace
 
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree) {
+                    std::string& err, const kernels::DraftTree* tree, const float* input_row, float* final_hidden) try {
     if (m.split) {   // the later cards' graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
         if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
         const core::OnDevice on(m.split_dev);
         if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    return launch_window(m, st, tokens, T, pos, pos3, err, tree, input_row, final_hidden);
+} catch (const std::exception& e) {
+    err = e.what();
+    cudaStreamSynchronize(st.stream);
+    return false;
 }
 
 namespace {
@@ -1278,7 +1345,7 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
 }
 
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
-                   const int32_t* pos3, std::string& err, bool paced) {
+                   const int32_t* pos3, std::string& err, bool paced) try {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
@@ -1297,6 +1364,10 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
         }
     }
     return chunk_finish(m, st, T, pos, err, pos3);
+} catch (const std::exception& e) {
+    err = e.what();
+    cudaStreamSynchronize(st.stream);
+    return false;
 }
 
 bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::string& err) {

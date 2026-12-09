@@ -18,9 +18,12 @@
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace basalt::core { class ExpertTier; }
 
 namespace basalt::dense {
 
@@ -65,6 +68,10 @@ struct Layer {
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
+    const float* router_bias = nullptr;   ///< [moe_experts], selection only
+    /// Per-expert gate/up and down scales [moe_experts] reproduce training-time NVFP4 inputs. Without them, use W4A16.
+    const float *act_gu = nullptr, *act_down = nullptr;
+    int tier_layer = -1;   ///< index in Options::expert_tier
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
@@ -122,6 +129,8 @@ struct Weights {
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
     const float* out_norm = nullptr;
     Linear head;
+    const uint16_t* host_embd = nullptr;   ///< host address of the mapped BF16 embedding
+    std::map<int32_t, std::vector<uint16_t>> exact_head;   ///< original head rows retained by the converter
     Mtp mtp;
     BlockDrafter dflash;
 };
@@ -135,6 +144,7 @@ struct Options {
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;                 ///< run the pack's drafter
     Drafter drafter = Drafter::None;    ///< which one
+    core::ExpertTier* expert_tier = nullptr;   ///< immutable expert homes owned by the adapter
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images
@@ -183,6 +193,10 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 /// of the whole context (true without). Sessions cost the pool nothing idle: running ones are admitted by its pages, and the
 /// newest give way to a conversation the pool cannot otherwise hold (preemption).
 bool room_for_session(Model& m, uint64_t reserve);
+/// Bytes beyond the KV reserve for later allocations and any pending prompt workspace. Expert tiers must leave these free.
+uint64_t kv_pool_spare(const Model& m);
+/// Device bytes of the decode window's scratch `m` holds already; shared_bytes counts them before the model exists.
+uint64_t window_scratch_bytes(const Model& m);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the
@@ -220,6 +234,9 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
+/// Prompt and decode scratch bytes for routed experts across `sessions`, including staging if `tiered`. Zero without routed experts.
+/// Set `all_qat` when every loaded routed layer has per-expert activation scales.
+uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered, bool all_qat = false);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)

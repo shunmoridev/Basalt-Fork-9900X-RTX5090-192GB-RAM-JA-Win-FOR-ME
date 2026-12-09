@@ -111,6 +111,8 @@ class Plan:
     TEXT_TYPE = "qwen3_5_text"
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
     V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
+    LAYER_PREFIX = "model.language_model.layers."
+    VISION = True
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
@@ -124,7 +126,7 @@ class Plan:
         """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
         return {}
 
-    def __init__(self, ck: C.Checkpoint, head: str | None = None):
+    def __init__(self, ck: C.Checkpoint, head: str | None = None, *, headers_only=False):
         tc = ck.text
         self.ck = ck
         if tc.get("model_type") != self.TEXT_TYPE:
@@ -146,7 +148,7 @@ class Plan:
             if k.startswith("model.visual.") or QUANT_SIDE.search(k):
                 continue
             key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
-            m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
+            m = re.fullmatch(re.escape(self.LAYER_PREFIX) + r"(\d+)\.(.+)", key)
             mm = re.fullmatch(r"mtp\.layers\.0\.(.+)", key)
             if m:
                 rule, name = self.RULES.get(m.group(2)), lambda r: f"blk.{m.group(1)}.{r}"
@@ -205,12 +207,13 @@ class Plan:
                 else:
                     ck.need(base + ".weight_scale_2", "F32", ())
                     self.scales[gname] = (base + ".weight_scale_2", False)
-            if form == "FP4Q":
+            if form == "FP4Q" and not headers_only:
                 self.amax[gname] = _bf16_amax(ck.t[k][0], ck.t[k][1], shape)
             if form == "F8Q":
                 if cols % 256:
                     raise S.ConvertError(f"{k}: F8_E4M3 rows of {cols} values (the kernels read multiples of 256)")
-                self.row_scale[gname] = f8q_row_scales(_bf16_row_amax(ck.t[k][0], ck.t[k][1], shape))
+                if not headers_only:
+                    self.row_scale[gname] = f8q_row_scales(_bf16_row_amax(ck.t[k][0], ck.t[k][1], shape))
             if dt == "F8_E4M3":
                 ck.need(k[:-len(".weight")] + ".weight_scale", "F32", ())
                 self.scales[gname] = (k[:-len(".weight")] + ".weight_scale", False)
@@ -535,7 +538,7 @@ def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ metadata
-def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = C.QWEN35_HF_SPLIT) -> dict:
+def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = C.QWEN35_HF_SPLIT, vision=True) -> dict:
     c, tc = ck.config, ck.text
     A = arch + "."
     d = ck.dir
@@ -588,12 +591,12 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
         A + "attention.recurrent_layers": [k == "linear_attention" for k in kinds],
         A + "full_attention_interval": int(tc["full_attention_interval"]),
         A + "nextn_predict_layers": int(tc.get("mtp_num_hidden_layers", 0)),
-        A + "image_token_id": int(c["image_token_id"]),
-        A + "video_token_id": int(c["video_token_id"]),
-        A + "vision_start_token_id": int(c["vision_start_token_id"]),
         "general.file_type": 40,
         "general.quantization_version": 2,
     })
+    if vision:
+        for key in ("image_token_id", "video_token_id", "vision_start_token_id"):
+            kv[A + key] = int(c[key])
     kv.update(C.tokenizer_kv(ck, split=split))
     return kv
 
@@ -901,12 +904,13 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
-            tv = pathlib.Path(tmp) / "text_vocab.gguf"
-            text_vocab(kv, tv)
-            job.file("vision/text_vocab", tv)
+            if plan.VISION:
+                mp = pathlib.Path(tmp) / "mmproj.gguf"
+                mmproj(ck, mp, name)
+                job.file("vision/mmproj", mp)
+                tv = pathlib.Path(tmp) / "text_vocab.gguf"
+                text_vocab(kv, tv)
+                job.file("vision/text_vocab", tv)
             extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
@@ -928,7 +932,8 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 **extra,
-                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
+                **({"vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"}}
+                   if plan.VISION else {}),
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
                                "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"}}

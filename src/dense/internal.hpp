@@ -3,6 +3,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -109,8 +110,13 @@ struct WindowScratch {
 /// alone, a few MiB each), counted in the pool's budget (core::PooledKv::set_unmapped).
 constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
+inline int moe_tile_rows(int used, bool qat) { return qat ? kernels::kPlanMaxPairs / used : kMoeTile; }
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
+    uint8_t* staged = nullptr;
+    unsigned long long* staged_table = nullptr;
+    std::vector<int32_t> route_ids;
+    std::vector<unsigned long long> host_table;
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
     void* a4x = nullptr;         // the chunk's rows as FP4 token planes, and their token scales
     float* gsx = nullptr;
@@ -170,7 +176,7 @@ public:
     Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
     Options o;
     Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
-    MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
+    MoeScratch moe;                              // a prompt chunk's routed experts
     MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
@@ -331,7 +337,8 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
 /// st.logits and the GDN rows for the commit.
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree = nullptr);
+                    std::string& err, const kernels::DraftTree* tree = nullptr, const float* input_row = nullptr,
+                    float* final_hidden = nullptr);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
 /// most Model::rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
 /// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into

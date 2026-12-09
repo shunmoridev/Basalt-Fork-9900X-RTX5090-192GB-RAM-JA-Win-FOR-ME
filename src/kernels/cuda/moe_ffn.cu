@@ -6,6 +6,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -81,6 +82,38 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
                 wgt[(size_t) t * n_used + k] = top_v[k] * inv;
             }
         }
+    }
+}
+
+__global__ void biased_top_k(const float* logits, const float* bias, int ld, int experts, int used, int32_t* ids, float* weights) {
+    __shared__ float scores[kMaxExperts];
+    const int lane = threadIdx.x;
+    const float* row = logits + (size_t) blockIdx.x * ld;
+    for (int e = lane; e < experts; e += 32) scores[e] = fmaxf(-INFINITY, row[e] + bias[e]);
+    __syncwarp();
+    int selected[kMaxUsed];
+    float maximum = -INFINITY;
+    for (int k = 0; k < used; ++k) {
+        float best = -INFINITY;
+        int id = INT_MAX;
+        for (int e = lane; e < experts; e += 32)
+            if (scores[e] > best || (scores[e] == best && e < id)) { best = scores[e]; id = e; }
+        for (int d = 16; d; d >>= 1) {
+            const float v = __shfl_xor_sync(0xffffffffu, best, d);
+            const int i = __shfl_xor_sync(0xffffffffu, id, d);
+            if (v > best || (v == best && i < id)) { best = v; id = i; }
+        }
+        selected[k] = id;
+        maximum = fmaxf(maximum, row[id]);
+        if (lane == 0) scores[id] = NAN;   // excluded even when the remaining scores are all -infinity
+        __syncwarp();
+    }
+    const float value = lane < used ? expf(row[selected[lane]] - maximum) : 0.0f;
+    const float sum = warp_sum(value);
+    if (lane < used) {
+        const size_t i = (size_t) blockIdx.x * used + lane;
+        ids[i] = selected[lane];
+        weights[i] = value / sum;
     }
 }
 
@@ -171,6 +204,58 @@ void check(const char* what) {
     }
 }
 
+
+// Match ModelOpt's nearest-even E2M1 rounding and FP32 operation order even under fast math.
+__device__ __forceinline__ float e2m1_magnitude(float m) {
+    const int i = (m > 0.25f) + (m >= 0.75f) + (m > 1.25f) + (m >= 1.75f) + (m > 2.5f) + (m >= 3.5f) + (m > 5.0f);
+    constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    return kMag[i];
+}
+__device__ __forceinline__ void fake_quant16(float (&v)[16], float s) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));
+    const float local = fminf(__fdiv_rn(amax, __fmul_rn(6.0f, s)), 448.0f);
+    const float step = __fmul_rn(float(__nv_fp8_e4m3(local)), s);
+    const float div = step == 0.0f ? 1.0f : step;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = __fmul_rn(copysignf(e2m1_magnitude(fabsf(__fdiv_rn(v[j], div))), v[j]), step);
+}
+
+__global__ void fake_quant_pairs_kernel(const float* x, const int32_t* ids, int pairs, int k, int hidden, const float* scale,
+                                        float* out) {
+    const int blocks = hidden / 16;
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long) pairs * blocks) return;
+    const int p = (int) (i / blocks), b = (int) (i % blocks);
+    const float4* src = reinterpret_cast<const float4*>(x + (size_t) (p / k) * hidden + 16 * b);
+    float v[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float4 f = src[q];
+        v[4 * q] = f.x, v[4 * q + 1] = f.y, v[4 * q + 2] = f.z, v[4 * q + 3] = f.w;
+    }
+    fake_quant16(v, scale[ids[p]]);
+    float4* d = reinterpret_cast<float4*>(out + (size_t) p * hidden + 16 * b);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) d[q] = make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
+}
+
+// Each aligned group of 16 in xh_pos contains one logical quantization block.
+__global__ void fake_quant_h_kernel(__half* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale) {
+    const int blocks = ff / 16;
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long) entries * blocks) return;
+    const int e = (int) (i / blocks), b = (int) (i % blocks);
+    __half* row = h + (size_t) e * ff + 16 * b;
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = __half2float(row[j]);
+    fake_quant16(v, scale[ids[dst[e]]]);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) row[j] = __float2half_rn(v[j]);
+}
+
 }  // namespace
 
 size_t tail_offset(int hidden, int ff) {
@@ -181,23 +266,27 @@ size_t blob_bytes(int hidden, int ff) { return (tail_offset(hidden, ff) + 16 + 1
 
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream) {
     if (T <= 0) return;
-    if (hidden != 2048) {
-        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
+    if (hidden != 2048 && hidden != 3072) {
+        basalt::log::error("basalt", "moe router: unsupported hidden width %d", hidden);
         std::abort();
     }
     // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
-    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
+    if (hidden == 3072)
+        launch_pdl(router_kernel<12>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0,
+                   (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    else launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
                rows, logits, ld);
     check("moe router");
 }
 
-void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream) {
+void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream, const float* bias) {
     if (T <= 0) return;
     if (n_expert > kMaxExperts || n_used > kMaxUsed || n_used > n_expert) {
         basalt::log::error("basalt", "moe top_k: %d experts, %d used", n_expert, n_used);
         std::abort();
     }
-    launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
+    if (bias) biased_top_k<<<T, 32, 0, (cudaStream_t) stream>>>(logits, bias, ld, n_expert, n_used, idx, wgt);
+    else launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
     check("moe top_k");
 }
 
@@ -223,6 +312,30 @@ void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const flo
     if (T <= 0) return;
     combine_kernel<__half><<<T, 256, 0, (cudaStream_t) stream>>>(resid, reinterpret_cast<const __half*>(y), wgt, sgate, ld, shared, n_used, hidden);
     check("moe combine");
+}
+
+void fake_quant_pairs(const float* x, const int32_t* ids, int pairs, int n_used, int hidden, const float* scale, float* out,
+                      void* stream) {
+    if (pairs <= 0) return;
+    if (hidden % 16) {
+        basalt::log::error("basalt", "moe fake_quant_pairs: width %d", hidden);
+        std::abort();
+    }
+    const long long n = (long long) pairs * (hidden / 16);
+    fake_quant_pairs_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, ids, pairs, n_used, hidden, scale, out);
+    check("moe fake_quant_pairs");
+}
+
+void fake_quant_h(uint16_t* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale, void* stream) {
+    if (entries <= 0) return;
+    if (ff % 16) {
+        basalt::log::error("basalt", "moe fake_quant_h: width %d", ff);
+        std::abort();
+    }
+    const long long n = (long long) entries * (ff / 16);
+    fake_quant_h_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<__half*>(h), dst, ids, entries,
+                                                                                       ff, scale);
+    check("moe fake_quant_h");
 }
 
 }  // namespace basalt::kernels::moe
