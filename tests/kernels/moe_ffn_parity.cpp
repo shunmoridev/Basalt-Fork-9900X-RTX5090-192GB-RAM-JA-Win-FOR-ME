@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,7 +27,7 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+constexpr int E = 256, K = 8;
 std::mt19937 rng(11);
 int fails = 0;
 
@@ -105,9 +106,85 @@ uint32_t f2u(float f) {
 }
 float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
 
+template <class It> float nearest_even(float value, It first, It end) {
+    const auto hi = std::lower_bound(first, end, value);
+    if (hi == first) return *first;
+    if (hi == end) return *(end - 1);
+    const auto lo = hi - 1;
+    const double midpoint = (*lo + *hi) * 0.5;
+    return value < midpoint || (value == midpoint && (lo - first) % 2 == 0) ? *lo : *hi;
+}
+
+void fake_quant_ref(float (&block)[16], float scale) {
+    static const auto e4m3 = [] {
+        std::array<float, 127> values{};
+        for (unsigned i = 0; i < values.size(); ++i) values[i] = (float) ue4m3(i);
+        return values;
+    }();
+    float amax = 0.0f;
+    for (float v : block) amax = std::max(amax, std::fabs(v));
+    const float local = amax / (6.0f * scale);
+    const float step = nearest_even(local, e4m3.begin(), e4m3.end()) * scale;
+    for (float& v : block) {
+        const float mag = step == 0.0f ? 0.0f : nearest_even(std::fabs(v / step), kE2m1, kE2m1 + 8);
+        v = std::copysign(mag * step, v);
+    }
+}
+
+void check_quant_pairs(const float* x, const int32_t* ids, int pairs, int hidden,
+                       const std::vector<float>& scales, const std::vector<float>& got) {
+    int mismatch = 0;
+    Stat error;
+    double ref_max = 0;
+    for (int p = 0; p < pairs; ++p) {
+        for (int c = 0; c < hidden; c += 16) {
+            float block[16];
+            std::copy_n(x + (p / K) * hidden + c, 16, block);
+            fake_quant_ref(block, scales[ids[p]]);
+            for (int j = 0; j < 16; ++j) {
+                const float value = got[p * hidden + c + j];
+                mismatch += f2u(value) != f2u(block[j]);
+                error.add(value, block[j]);
+                ref_max = std::max(ref_max, std::fabs((double) block[j]));
+            }
+        }
+    }
+    report("fake_quant_pairs", "CPU, FP32", error, 0.0, ref_max);
+    std::printf("  fake_quant_pairs: %d FP32 bit mismatches\n", mismatch);
+    fails += mismatch != 0;
+}
+
+void check_quant_h(const std::vector<uint16_t>& before, const std::vector<uint16_t>& after,
+                   const std::vector<int32_t>& dst, const int32_t* ids, int ff, const std::vector<float>& scales) {
+    int mismatch = 0;
+    Stat error;
+    double ref_max = 0;
+    for (size_t entry = 0; entry < dst.size(); ++entry) {
+        for (int c = 0; c < ff; c += 16) {
+            float block[16];
+            for (int j = 0; j < 16; ++j)
+                block[j] = __half2float(__ushort_as_half(before[entry * ff + basalt::kernels::xt::xh_pos(c + j)]));
+            fake_quant_ref(block, scales[ids[dst[entry]]]);
+            for (int j = 0; j < 16; ++j) {
+                const auto ref = __float2half_rn(block[j]);
+                const auto bits = after[entry * ff + basalt::kernels::xt::xh_pos(c + j)];
+                mismatch += bits != __half_as_ushort(ref);
+                error.add(__half2float(__ushort_as_half(bits)), __half2float(ref));
+                ref_max = std::max(ref_max, std::fabs((double) __half2float(ref)));
+            }
+        }
+    }
+    report("fake_quant_h", "CPU, rounded to f16", error, 0.0, ref_max);
+    std::printf("  fake_quant_h: %d f16 bit mismatches\n", mismatch);
+    fails += mismatch != 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool haru = argc == 2 && std::strcmp(argv[1], "--haru") == 0;
+    if (argc > 1 && !haru) return 2;
+    const int H = haru ? 3072 : 2048, F = haru ? 1024 : 512;
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
     std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
@@ -205,6 +282,34 @@ int main() {
     std::printf("  top_k experts: %d of %d differ from the CPU's\n", wrong_idx, T * K);
     fails += wrong_idx != 0;
     report("top_k weights", "double softmax", k_stat, 1e-5, 1.0);
+
+    // Bias affects selection only. Weights use the original scores.
+    std::vector<float> bias(E);
+    for (int e = 0; e < E; ++e) bias[e] = e % 5 == 0 ? 50.0f : -10.0f;
+    float* dbias = up(bias);
+    moe::top_k(dlog, RR, T, E, K, dtk, dtw, nullptr, dbias);
+    const auto biased_ids = down_(dtk, T * K);
+    const auto biased_weights = down_(dtw, T * K);
+    Stat biased_stat;
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> ord(E);
+        std::iota(ord.begin(), ord.end(), 0);
+        const float* row = logits.data() + t * RR;
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return row[a] + bias[a] > row[b] + bias[b]; });
+        double mx = row[ord[0]], sum = 0;
+        for (int k = 1; k < K; ++k) mx = std::max(mx, (double) row[ord[k]]);
+        for (int k = 0; k < K; ++k) sum += std::exp(row[ord[k]] - mx);
+        for (int k = 0; k < K; ++k) {
+            fails += ord[k] != biased_ids[t*K+k];
+            biased_stat.add(biased_weights[t*K+k], std::exp(row[ord[k]] - mx) / sum);
+        }
+    }
+    report("biased top-k weights", "selected double softmax", biased_stat, 1e-5, 1.0);
+    moe::top_k(dlog + 5 * RR, RR, 1, E, K, dtk, dtw, nullptr, dbias);
+    fails += std::memcmp(down_(dtk, K).data(), biased_ids.data() + 5*K, K*sizeof(int32_t)) != 0;
+    fails += std::memcmp(down_(dtw, K).data(), biased_weights.data() + 5*K, K*sizeof(float)) != 0;
+    CK(cudaFree(dbias));
+    moe::top_k(dlog, RR, T, E, K, dtk, dtw, nullptr);
 
     // ---- combine
     std::printf("combine (BF16 residual + routed + sigmoid(gate) shared):\n");
@@ -374,6 +479,57 @@ int main() {
             }
         }
         fails += bad_t != 0;
+        if (haru) {
+            constexpr int rows = 12, token = 5;
+            std::vector<float> qx(gx.begin(), gx.begin() + rows * H);
+            const float ties[16] = {6, -6, .25f, -.25f, .75f, -.75f, 1.25f, -1.25f,
+                                    1.75f, -1.75f, 2.5f, -2.5f, 3.5f, -3.5f, 5, -5};
+            std::copy_n(ties, 16, qx.begin());
+            std::fill_n(qx.begin() + 16, 16, -0.0f);
+            qx[32] = 32.0f;
+            // With scale 1/256 these maxima put the local E4M3 scale halfway above an even and an odd code.
+            std::fill_n(qx.begin() + 48, 32, 0.0f);
+            qx[48] = 6.375f;
+            qx[64] = 7.125f;
+            std::vector<float> gu_scale(E), down_scale(E);
+            for (int e = 0; e < E; ++e) {
+                gu_scale[e] = (8 + e) / 2048.0f;
+                down_scale[e] = (3 + e) / 4096.0f;
+            }
+            std::vector<int32_t> ids(rows * K);
+            for (int t = 0; t < rows; ++t)
+                for (int k = 0; k < K; ++k) ids[t * K + k] = (t + K - 1 - k) % K;
+            float* dqx = up(qx);
+            float* dgu = up(gu_scale);
+            float* ddown = up(down_scale);
+            int32_t* dids = up(ids);
+            auto qat = [&](int start, int n) {
+                const int pairs = n * K;
+                const auto* selected = dids + start * K;
+                basalt::kernels::moe_plan(selected, n, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
+                moe::TilePlan tp{tptr, tst, tng, tdst, ttok, pairs};
+                moe::fake_quant_pairs(dqx + start * H, selected, pairs, K, H, dgu, ty, nullptr);
+                check_quant_pairs(qx.data() + start * H, ids.data() + start * K, pairs, H, gu_scale, down_(ty, pairs * H));
+                tp.tok = tdst;
+                moe::gate_up_tile(ex, tp, ty, pairs, xh, th, nullptr);
+                const auto before = down_(th, pairs * F);
+                moe::fake_quant_h(th, tdst, selected, pairs, F, ddown, nullptr);
+                moe::down_tile(ex, tp, th, ty, nullptr);
+                const auto dst = down_(tdst, pairs);
+                if (n > 1 && std::is_sorted(dst.begin(), dst.end())) {
+                    std::printf("  FAIL: QAT tile needs a non-identity dst permutation\n");
+                    ++fails;
+                }
+                check_quant_h(before, down_(th, pairs * F), dst, ids.data() + start * K, F, down_scale);
+                return down_(ty + (token - start) * K * H, K * H);
+            };
+            const auto solo = qat(token, 1);
+            const auto tiled = qat(0, rows);
+            const bool same = !std::memcmp(solo.data(), tiled.data(), solo.size() * sizeof(float));
+            std::printf("  QAT down_tile, token %d alone and in %d rows: %s\n", token, rows, same ? "bitwise equal" : "DIFFER");
+            fails += !same;
+            CK(cudaFree(dids)); CK(cudaFree(ddown)); CK(cudaFree(dgu)); CK(cudaFree(dqx));
+        }
         std::printf("microbench, tile (moe_plan included), per call:\n");
         for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {64, 24}}) {
             const auto gi = choices(rows, spread);

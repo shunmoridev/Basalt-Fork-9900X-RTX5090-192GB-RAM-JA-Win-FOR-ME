@@ -179,16 +179,16 @@ int main() {
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
-    {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
-        const int HV = 48, N = 2 * HV;
-        std::vector<uint16_t> w((size_t) N * H);
+    for (const int HV : {48, 64}) {   // Tc covers full and ragged chunks.
+        const int width = HV == 48 ? H : 3072, N = 2 * HV;
+        std::vector<uint16_t> w((size_t) N * width);
         for (auto& v : w) v = bf(0.02f * nd(rng));
         auto dt = randn(HV, 0.5f), sa = randn(HV, 0.3f);
         for (auto& v : sa) v = -std::exp(v);
         uint16_t* dw = up(w);
         float *ddt = up(dt), *dsa = up(sa);
         for (const int Tc : {2048, 37}) {
-            auto x = randn((size_t) Tc * H);
+            auto x = randn((size_t) Tc * width);
             for (size_t i = 0; i < x.size(); i += 97) x[i] *= 8.f;   // a few large activations
             float *dx = up(x), *dg = nullptr, *db = nullptr, *dab = nullptr, *dg0 = nullptr, *db0 = nullptr;
             cudaMalloc(&dg, (size_t) Tc * HV * 4);
@@ -196,9 +196,9 @@ int main() {
             cudaMalloc(&dg0, (size_t) Tc * HV * 4);
             cudaMalloc(&db0, (size_t) Tc * HV * 4);
             cudaMalloc(&dab, (size_t) Tc * N * 4);
-            basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
-            basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, H, S);
-            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S);
+            basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, width, S);
+            basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, width, S);
+            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S, HV);
             auto g = down(dg, (size_t) Tc * HV), b = down(db, (size_t) Tc * HV), g0 = down(dg0, (size_t) Tc * HV),
                  b0 = down(db0, (size_t) Tc * HV);
             std::vector<float> gg, bb, gg0, bb0;
@@ -206,9 +206,9 @@ int main() {
             for (int t = 0; t < Tc; t += (Tc > 100 ? 7 : 1))
                 for (int h = 0; h < HV; ++h) {
                     double a = 0, bs = 0;
-                    for (int k = 0; k < H; ++k) {
-                        a += (double) x[(size_t) t * H + k] * fb(w[(size_t) h * H + k]);
-                        bs += (double) x[(size_t) t * H + k] * fb(w[(size_t) (HV + h) * H + k]);
+                    for (int k = 0; k < width; ++k) {
+                        a += (double) x[(size_t) t * width + k] * fb(w[(size_t) h * width + k]);
+                        bs += (double) x[(size_t) t * width + k] * fb(w[(size_t) (HV + h) * width + k]);
                     }
                     const double v = a + dt[h];
                     wg.push_back((v > 20 ? v : std::log1p(std::exp(v))) * sa[h]);
@@ -230,9 +230,9 @@ int main() {
                     cudaEventRecord(e0, S);
                     for (int r = 0; r < R; ++r) {
                         if (pass == 0) {
-                            basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, H, S);
-                            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S);
-                        } else basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
+                            basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, width, S);
+                            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S, HV);
+                        } else basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, width, S);
                     }
                     cudaEventRecord(e1, S);
                     cudaEventSynchronize(e1);

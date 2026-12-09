@@ -1993,7 +1993,19 @@ def main():
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
+    ap.add_argument("--headers", metavar="JSON", help="with --dry-run --checkpoint HARU_DIR: plan from saved tensor headers")
     a = ap.parse_args()
+    if a.headers:
+        allowed = {"dry_run", "checkpoint", "headers", "head"}
+        extras = [k for k, v in vars(a).items() if k not in allowed and v != ap.get_default(k)]
+        if not a.dry_run or not a.checkpoint or extras:
+            ap.error("--headers requires --dry-run --checkpoint HARU_DIR and accepts optional --head")
+        import checkpoint_qwen35moe as M
+        try:
+            M.dry_run(a.checkpoint, a.headers, a.head)
+        except (S.ConvertError, OSError, ValueError, KeyError) as e:
+            die(str(e))
+        return
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -2159,7 +2171,9 @@ def main():
                 ap.error("--head goes with a qwen35 checkpoint")
             from_checkpoint(a)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
+        if checkpoint_model_type(Path(a.checkpoint)) in ("haru", "qwen3_5_moe"):
+            if a.drafter and checkpoint_model_type(Path(a.checkpoint)) == "haru":
+                ap.error("Haru preview has no block drafter")
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return

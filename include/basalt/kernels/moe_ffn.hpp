@@ -28,14 +28,21 @@ size_t tail_offset(int hidden, int ff);
 size_t blob_bytes(int hidden, int ff);
 
 /// logits[t][r] = x_t . w_r for the `rows` rows of w (BF16 [rows][hidden]: the router's, then the shared expert's gate), x
-/// FP32 [T][hidden]; hidden 2048.  Rows of logits are `ld` floats apart.
+/// FP32 [T][hidden]; hidden 2048 or 3072.  Rows of logits are `ld` floats apart.
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream);
 
 /// For each of T tokens (rows of `logits`, `ld` floats apart; the router's `n_expert` outputs come first): softmax over the
 /// `n_expert` logits, the `n_used` largest (the lower expert first on a tie) as
 /// idx[t][k] with their probabilities renormalised to sum 1 (the sum clamped to 6.1e-5 below) as wgt[t][k], k in descending
-/// order of probability.
-void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream);
+/// order of probability. With bias [n_expert], rank logits + bias, then softmax the selected original logits.
+void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream, const float* bias = nullptr);
+
+/// ModelOpt NVFP4 uses nearest-even E2M1 with step e4m3(min(amax / (6 * s), 448)) * s per 16 values.
+/// FP32 out[pairs][hidden] uses x[p / n_used] and expert scale s = scale[ids[p]] for row p.
+void fake_quant_pairs(const float* x, const int32_t* ids, int pairs, int n_used, int hidden, const float* scale, float* out,
+                      void* stream);
+/// Quantizes gate_up_tile's f16 h[entries][ff] in place (xh_pos layout), with scale[ids[dst[i]]] for entry i.
+void fake_quant_h(uint16_t* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale, void* stream);
 
 /// The pairs p = t * n_used + k of T tokens' choices idx [T][n_used] grouped by expert, for the grouped products of a prompt
 /// chunk: bounds [n_expert + 1] (the first entry of each expert's run), and for entry i its token row tok[i], its pair
