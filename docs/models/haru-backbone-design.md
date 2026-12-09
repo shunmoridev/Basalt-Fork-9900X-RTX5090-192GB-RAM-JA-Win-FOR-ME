@@ -1,4 +1,4 @@
-# Haru backbone in qwen35moe
+# Haru backbone in qwen35moe (design)
 
 The pack remains a qwen35moe model. Geometry comes from the existing metadata. Haru adds a tensor per routing layer, 64 GDN value heads, 3072-wide inputs and 1024-wide routed experts. No MTP weights are present.
 

@@ -6,6 +6,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -204,6 +205,61 @@ void check(const char* what) {
     }
 }
 
+
+// NVFP4 activation quantization as quantization-aware training applies it (ModelOpt's per-expert input scale s): a block of
+// 16 values gets the scale e4m3(min(amax / (6 s), 448)) * s, its values the nearest-even E2M1 code times that scale. The
+// arithmetic is correctly rounded FP32 in the reference's order (the file may build with fast math).
+__device__ __forceinline__ float e2m1_magnitude(float m) {
+    const int i = (m > 0.25f) + (m >= 0.75f) + (m > 1.25f) + (m >= 1.75f) + (m > 2.5f) + (m >= 3.5f) + (m > 5.0f);
+    constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    return kMag[i];
+}
+__device__ __forceinline__ void fake_quant16(float (&v)[16], float s) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));
+    const float local = fminf(__fdiv_rn(amax, __fmul_rn(6.0f, s)), 448.0f);
+    const float step = __fmul_rn(float(__nv_fp8_e4m3(local)), s);
+    const float div = step == 0.0f ? 1.0f : step;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = __fmul_rn(copysignf(e2m1_magnitude(fabsf(__fdiv_rn(v[j], div))), v[j]), step);
+}
+
+// one thread a 16-value block: pair p's row of x[p / k], its expert's scale
+__global__ void fake_quant_pairs_kernel(const float* x, const int32_t* ids, int pairs, int k, int hidden, const float* scale,
+                                        float* out) {
+    const int blocks = hidden / 16;
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long) pairs * blocks) return;
+    const int p = (int) (i / blocks), b = (int) (i % blocks);
+    const float4* src = reinterpret_cast<const float4*>(x + (size_t) (p / k) * hidden + 16 * b);
+    float v[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float4 f = src[q];
+        v[4 * q] = f.x, v[4 * q + 1] = f.y, v[4 * q + 2] = f.z, v[4 * q + 3] = f.w;
+    }
+    fake_quant16(v, scale[ids[p]]);
+    float4* d = reinterpret_cast<float4*>(out + (size_t) p * hidden + 16 * b);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) d[q] = make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
+}
+
+// in place on f16 rows of entries; an aligned 16 of the xh_pos layout is one logical block, so the block's set is the same
+__global__ void fake_quant_h_kernel(__half* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale) {
+    const int blocks = ff / 16;
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long) entries * blocks) return;
+    const int e = (int) (i / blocks), b = (int) (i % blocks);
+    __half* row = h + (size_t) e * ff + 16 * b;
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = __half2float(row[j]);
+    fake_quant16(v, scale[ids[dst[e]]]);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) row[j] = __float2half_rn(v[j]);
+}
+
 }  // namespace
 
 size_t tail_offset(int hidden, int ff) {
@@ -260,6 +316,30 @@ void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const flo
     if (T <= 0) return;
     combine_kernel<__half><<<T, 256, 0, (cudaStream_t) stream>>>(resid, reinterpret_cast<const __half*>(y), wgt, sgate, ld, shared, n_used, hidden);
     check("moe combine");
+}
+
+void fake_quant_pairs(const float* x, const int32_t* ids, int pairs, int n_used, int hidden, const float* scale, float* out,
+                      void* stream) {
+    if (pairs <= 0) return;
+    if (hidden % 16) {
+        basalt::log::error("basalt", "moe fake_quant_pairs: width %d", hidden);
+        std::abort();
+    }
+    const long long n = (long long) pairs * (hidden / 16);
+    fake_quant_pairs_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, ids, pairs, n_used, hidden, scale, out);
+    check("moe fake_quant_pairs");
+}
+
+void fake_quant_h(uint16_t* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale, void* stream) {
+    if (entries <= 0) return;
+    if (ff % 16) {
+        basalt::log::error("basalt", "moe fake_quant_h: width %d", ff);
+        std::abort();
+    }
+    const long long n = (long long) entries * (ff / 16);
+    fake_quant_h_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<__half*>(h), dst, ids, entries,
+                                                                                       ff, scale);
+    check("moe fake_quant_h");
 }
 
 }  // namespace basalt::kernels::moe

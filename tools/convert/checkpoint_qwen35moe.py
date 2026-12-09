@@ -243,8 +243,29 @@ class HaruPlan(MoePlan):
         super().__init__(ck, head, headers_only=headers_only)
         self.tensors.update((t.name, t) for t in self.extra.values())
         self.tensors[self.CONTROL_ROWS] = Q.Tensor(self.CONTROL_ROWS, "BF16", "lm_head.weight", "id", [hidden, 2])
+        # Quantization-aware training quantized the experts' inputs too: keep each expert's input scale (gate and up
+        # share one) so the engine quantizes the inputs the same way.
+        self.act_scales = {}
+        for layer in sorted(l for l in self.nvfp4_layers if l < self.n_layers):
+            for role, projs in (("gu", ("gate_proj", "up_proj")), ("down", ("down_proj",))):
+                name = f"blk.{layer}.exp_act_{role}.scale"
+                src = f"{self.LAYER_PREFIX}{layer}.mlp.experts.0.{projs[0]}.input_scale"
+                self.act_scales[name] = (layer, projs)
+                self.tensors[name] = Q.Tensor(name, "F32", src, "id", [self.n_expert])
 
     def float_bytes(self, name):
+        if name in self.act_scales:
+            layer, projs = self.act_scales[name]
+            out = np.empty(self.n_expert, "<f4")
+            for e in range(self.n_expert):
+                base = f"{self.LAYER_PREFIX}{layer}.mlp.experts.{e}."
+                v = [float(self.ck.values(base + p + ".input_scale")) for p in projs]
+                if any(x != v[0] for x in v):
+                    raise S.ConvertError(f"{base}: the gate and up input scales differ")
+                if not (np.isfinite(v[0]) and v[0] > 0):
+                    raise S.ConvertError(f"{base}{projs[0]}.input_scale: expected a positive finite scale")
+                out[e] = v[0]
+            return out.tobytes()
         if name == self.CONTROL_ROWS:
             p, offset = self.ck.t["lm_head.weight"][:2]
             width = self.hidden * 2

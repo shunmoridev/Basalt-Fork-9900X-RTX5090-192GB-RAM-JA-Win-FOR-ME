@@ -639,6 +639,32 @@ private:
                 if (!L.router_bias) return false;
             }
         }
+        // a quantization-aware trained pack's expert input scales: both or neither, one positive scale an expert
+        const TensorInfo* act_gu = gg.find(p + "exp_act_gu.scale");
+        const TensorInfo* act_down = gg.find(p + "exp_act_down.scale");
+        if ((act_gu != nullptr) != (act_down != nullptr)) {
+            err = p + "exp_act_gu.scale / exp_act_down.scale: expected both expert input scales or neither";
+            return false;
+        }
+        if (act_gu) {
+            if (H != 3072) {   // the QAT path hands gate/up FP32 pair rows, which the 3072-wide tile kernel reads directly
+                err = p + "exp_act_gu.scale: expert input scales need the 3072-wide experts";
+                return false;
+            }
+            for (auto [t, out] : {std::pair{act_gu, &L.act_gu}, std::pair{act_down, &L.act_down}}) {
+                if (t->type != kTypeF32 || t->shape != std::vector<uint64_t>{(uint64_t) g.moe_experts} || !readable(gg, *t, alignof(float))) {
+                    err = t->name + ": expected an F32 vector with one entry per expert";
+                    return false;
+                }
+                const float* values = reinterpret_cast<const float*>(gg.tensor_data(*t));
+                if (!std::all_of(values, values + g.moe_experts, [](float v) { return std::isfinite(v) && v > 0.0f; })) {
+                    err = t->name + ": expected positive finite input scales";
+                    return false;
+                }
+                *out = (const float*) upload(gg, *t, err);
+                if (!*out) return false;
+            }
+        }
         if (tier_ && il < g.n_layers) L.tier_layer = il;
         else L.experts = experts_dev_ + (tier_ ? 0 : (uint64_t) il * layer_bytes_);
         return L.router != nullptr;

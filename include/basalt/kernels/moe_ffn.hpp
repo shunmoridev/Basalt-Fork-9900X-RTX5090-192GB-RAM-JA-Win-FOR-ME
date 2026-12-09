@@ -37,6 +37,14 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
 /// order of probability. With bias [n_expert], rank logits + bias, then softmax the selected original logits.
 void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream, const float* bias = nullptr);
 
+/// NVFP4 activation quantization as a quantization-aware trained pack's experts saw it (ModelOpt: one input scale s per
+/// expert; each 16 values scaled by e4m3(min(amax / (6 s), 448)) s, rounded to the nearest-even E2M1 value), FP32 out.
+/// fake_quant_pairs: out[p][hidden] = the quantized row x[p / n_used] with s = scale[ids[p]], for the pairs p < pairs.
+void fake_quant_pairs(const float* x, const int32_t* ids, int pairs, int n_used, int hidden, const float* scale, float* out,
+                      void* stream);
+/// fake_quant_h: in place on gate_up_tile's h [entries][ff] (f16, xh_pos layout), entry i's s = scale[ids[dst[i]]].
+void fake_quant_h(uint16_t* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale, void* stream);
+
 /// The pairs p = t * n_used + k of T tokens' choices idx [T][n_used] grouped by expert, for the grouped products of a prompt
 /// chunk: bounds [n_expert + 1] (the first entry of each expert's run), and for entry i its token row tok[i], its pair
 /// dst[i] and its expert exp[i].  The entries of an expert are in no fixed order.  T * n_used at most 32768.

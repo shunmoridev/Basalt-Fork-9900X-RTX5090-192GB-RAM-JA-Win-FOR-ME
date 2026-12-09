@@ -377,14 +377,18 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    // a quantization-aware trained pack's experts take their inputs NVFP4-quantized with each expert's own scale: every
+    // pair gets its own input row, so prompt chunks take the decode products too, in tiles of moe_plan's pairs
+    const bool qat = L.act_gu != nullptr;
+    const int tile = qat ? kernels::kPlanMaxPairs / K : kMoeTile;
+    for (int t0 = 0; t0 < T; t0 += tile) {
+        const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk && !L.router_bias) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s, L.router_bias);
         const auto* blobs = L.tier_layer < 0 ? L.expert_blobs : stage_routes(m, ms, L.tier_layer, n * K, ex.blob, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (chunk && !qat) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
@@ -430,8 +434,15 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
             kernels::moe_plan(ms.idx, n, K, E, blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
-            const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
+            kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
+            if (qat) {   // the pairs' quantized rows in y (free until the down products), each entry reading its pair's row
+                kernels::moe::fake_quant_pairs(x, ms.idx, n * K, K, H, L.act_gu, ms.y, s);
+                tp.tok = ms.dst;
+                kernels::moe::gate_up_tile(ex, tp, ms.y, n * K, ms.xh, ms.h16, s);
+                kernels::moe::fake_quant_h(ms.h16, ms.dst, ms.idx, n * K, F, L.act_down, s);
+            } else {
+                kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
+            }
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
