@@ -146,6 +146,12 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
         }
         if (!home_given_up(xcache.slots_after_shrink(keep), e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
+        // the experts routed lately keep slots below the cut, as for the elastic KV and a prompt's loan
+        if (!move_routed_below(xcache.slots_after_shrink(keep), "VRAM", e)) {
+            res_upload();
+            e = "VRAM: " + e;
+            return false;
+        }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself
         const bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();

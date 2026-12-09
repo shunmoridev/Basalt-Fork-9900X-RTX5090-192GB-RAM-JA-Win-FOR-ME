@@ -193,7 +193,7 @@ bool QfnEngine::rank_swaps(const SwapRankInput& input, bool across, size_t base,
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void QfnEngine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
+    if (!batch_adapt || xq_stage != 0 || ver.zero_doorbell() || (ba_win + 1) % o.adapt_every != 0) return;
     const SwapRankInput input = rank_input();
     const size_t base = (size_t) o.adapt_swaps;
     ahead_across_ = xq_across;
@@ -584,7 +584,7 @@ bool QfnEngine::xq_drain() {
 int QfnEngine::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
+    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor, o.vram_elastic))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {
