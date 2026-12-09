@@ -522,6 +522,13 @@ target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 pre
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
+if(BASALT_MODEL_QWEN35MOE)
+  # Haru's backbone behind a pipe for serve/haru (docs/models/haru.md)
+  add_executable(basalt-haru src/models/qwen35/haru_engine.cpp)
+  target_link_libraries(basalt-haru PRIVATE model_qwen35 ${_gpu_runtime_target})
+  basalt_embed_manifest(basalt-haru)
+  basalt_ship_to_bin(basalt-haru)
+endif()
 if(BUILD_TESTING)
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
