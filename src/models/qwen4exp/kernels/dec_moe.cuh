@@ -812,7 +812,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
@@ -820,7 +820,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
                 row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
                 tail_scale<TD>(s2, sc);
@@ -828,7 +828,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
                 row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
                 tail_scale<TD>(s, sc);
@@ -842,7 +842,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
@@ -850,7 +850,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
                 row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
                 tail_scale<TD>(s2, sc);
@@ -858,7 +858,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
                 row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
                 tail_scale<TD>(s, sc);
@@ -872,7 +872,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) warp * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
@@ -880,7 +880,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 tail_scale<TD>(s1, sc);
                 if (lane == 0) s_out[(e - e0) * ROWS + warp] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
                 row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
                 tail_scale<TD>(s2, sc);
@@ -888,7 +888,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
                 row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
                 tail_scale<TD>(s, sc);

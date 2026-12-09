@@ -54,7 +54,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
 
 bool Verifier::finisher_on() const {
     return g_commit_async && next_ == nullptr && lb_ == 0 && le_ >= g_->n_layers && commit_ctl_ != nullptr &&
-           fin_blocks_ > 0;
+           fin_blocks_ > 0 && solo_max_t() <= basalt::kernels::kVerifySegMaxT;
 }
 
 bool Verifier::lazy_on() const {
@@ -159,7 +159,10 @@ bool Verifier::capture_commit(std::string& err) {
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
-            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
+            if (ok && solo_max_t() > kVerifySegMaxT)
+                gdn_commit_layers(ga, cm_, kCommitBlocks, solo_max_t());
+            else if (ok)
+                gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
         }
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
     } catch (const std::exception& e) {

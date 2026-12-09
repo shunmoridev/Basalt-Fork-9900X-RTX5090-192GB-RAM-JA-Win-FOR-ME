@@ -125,6 +125,24 @@ listed tokens' rows on the card: the whole codebooks stay in pinned host memory,
 values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
 
+### Hybrid serving and sampling
+
+`--drafter dual` loads both drafters on one GPU. Each request starts with MTP and uses the number of tokens retained per
+window to decide when to try DFlash 2 and when to return to MTP. The engine logs the proposal and switch counts at request
+end. `--mtp-window` limits draft attention and the prompt cells that the MTP needs to populate. Target attention still uses
+the configured context.
+
+`--think-temp` and `--answer-temp` set phase temperatures for sampled requests. Each unspecified phase uses the request
+temperature. The prompt's last thinking marker determines the initial phase. A generated marker uses the outgoing
+temperature, and the tokens after it use the incoming temperature. A greedy request ignores both overrides.
+
+`--ja-anti-cn` penalizes tokens containing CJK ideographs outside CP932, with exceptions for Japanese kanji. It applies
+the same standing penalty to the verifier and both draft heads when serving on one GPU.
+
+With Hybrid drafting, phase temperatures or the Japanese guard enabled, a shared verifier round containing a sampled
+request uses one target row per slot. This keeps the sampled round on the draft-off verification shape. An unshared
+slot and rounds with only greedy requests continue to use the selected drafter.
+
 ## Speed
 
 Decode windows run the routed experts with 16-bit activations; prompt reads of 1,024 tokens or more run them as FP4 products.

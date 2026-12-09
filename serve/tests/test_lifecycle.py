@@ -1,6 +1,7 @@
 """Model discovery, on-demand loading and safe unloading over the actual HTTP API."""
 import json
 import io
+import os
 import subprocess
 import tempfile
 import time
@@ -148,7 +149,8 @@ class Lifecycle(unittest.TestCase):
                         code, body = self.request("/v1/chat/completions", {**chat, "stream": stream})
                         self.assertEqual(code, 503, body)
                         self.assertIn("the engine could not be started", body["error"]["message"])
-                        self.assertIn("no-such-engine", body["error"]["message"])
+                        reason = "[WinError 2]" if os.name == "nt" else "no-such-engine"
+                        self.assertIn(reason, body["error"]["message"])
                         self.assertIsNone(engine.proc)
                         self.assertFalse(engine.starting)
 

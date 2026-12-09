@@ -18,6 +18,9 @@
 
 namespace basalt::kernels {
 
+/// Add a vocabulary bias to each row in place. A subset row uses its full-vocabulary id from map.
+void add_vocab_bias(float* logits, int rows, int width, const float* bias, const int32_t* map, void* stream);
+
 // The sampled list: top_k as given, 0 (off) or more than the vocabulary the whole vocabulary.  The top_k kernels keep
 // lists up to kSamplerNarrowMax; a longer one takes the wide path (sorted rows), which needs sampler_wide_reserve.
 constexpr int kSamplerNarrowMax = 64;

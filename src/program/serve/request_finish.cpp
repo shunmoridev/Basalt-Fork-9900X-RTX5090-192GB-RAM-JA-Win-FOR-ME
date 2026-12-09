@@ -76,10 +76,10 @@ Flow Request::complete() {
             }
         }
     }
-    const DoneCounts dc = done_counts();
+    const DoneCounts dc = prewarm ? DoneCounts{} : done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way
-    fresh = n - resume;
+    fresh = n - resume - (prewarm ? 1 : 0);
     read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : fresh;
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
@@ -112,12 +112,35 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
-                (long long) produced_n,
-                (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
-                (long long) resume, (long long) dc.hits, (long long) dc.lookups,
-                (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows);
+    if (!ram_out) {
+        char extra[640];
+        int extra_len = 0;
+        extra[0] = '\0';
+        if (semi_lossy_stats.enabled) {
+            const auto& s = semi_lossy_stats;
+            extra_len = std::snprintf(extra, sizeof extra,
+                          " semi_lossy_relaxed=%d semi_lossy_skipped_blocks=%d semi_lossy_skipped_toks=%d"
+                          " semi_lossy_catchups=%d semi_lossy_catchup_ms=%.3f semi_lossy_verify_ms=%.3f"
+                          " semi_lossy_draft_ms=%.3f semi_lossy_target_ms=%.3f"
+                          " semi_lossy_scope_blocked=%d semi_lossy_guard_blocked=%d semi_lossy_loop_blocked=%d",
+                          s.relaxed, s.skipped_blocks, s.skipped_tokens, s.catchups, s.catchup_ms,
+                          s.verify_ms, s.draft_ms, s.target_ms, s.scope_blocked, s.guard_blocked, s.loop_blocked);
+        }
+        if (wide_windows_gt8 > 0 || req_dflash2_chain_conf > 0.0f) {
+            const auto& s = df2_chain_stats;
+            const size_t at = (size_t) std::clamp(extra_len, 0, (int) sizeof extra - 1);
+            std::snprintf(extra + at, sizeof extra - at,
+                          " wide_windows_gt8=%d df2_chain_offered=%d df2_chain_b1_rows=%d df2_chain_b2_rows=%d"
+                          " df2_chain_b1_acc=%d df2_chain_b2_acc=%d",
+                          wide_windows_gt8, s.offered, s.b1_rows, s.b2_rows, s.b1_acc, s.b2_acc);
+        }
+        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld%s\n",
+                    (long long) produced_n,
+                    (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
+                    (long long) resume, (long long) dc.hits, (long long) dc.lookups,
+                    (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
+                    (long long) dc.offloaded, (long long) windows, extra);
+    }
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
@@ -162,6 +185,7 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
+            sl.phase_temperature = phase_temperature;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
             sl.x = x;
@@ -193,7 +217,7 @@ Flow Request::complete() {
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
                             sl.script_guard = script_guard;
-                            sl.bias = req_bias_present ? req_bias : std::vector<float>{};
+                            sl.bias = logit_bias();
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
             select_slot_checkpoints(runtime_.checks, runtime_.live,
@@ -232,6 +256,7 @@ Flow Request::complete() {
             }
         }
     }
+    if (!in_batch && yielded_at < 0) request_drafter_end();
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
             std::printf("ERR %s\n", runtime_.err.c_str());

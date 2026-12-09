@@ -34,6 +34,17 @@ basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, in
 
 }
 
+void mtp_detail::q8_routed_experts(const basalt::kernels::NativeExpertLayout& layout, const uint8_t* experts,
+                                  const int32_t* ids, const float* x, int rows, int k, basalt::kernels::DmPlan* plan,
+                                  unsigned int* sync, void* xq, void* scratch, float* out, void* stream) {
+    using namespace basalt::kernels;
+    const int count = rows * k;
+    moe_group_resident(ids, count, k, experts, (int64_t) layout.bytes, plan->ptr, plan->start, plan->counts,
+                       plan->dst, plan->tok, stream);
+    native_quantize_q8_1(x, xq, (int) layout.n_embd, rows, stream);
+    dec_moe_vram(layout, plan, xq, scratch, out, sync, stream, 0, count);
+}
+
 // The hidden input branch: h2_ <- fc_hidden(rms(R) * w) per stream, T rows.
 void MtpDrafter::record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t cs) {
     using namespace basalt::kernels;
@@ -261,11 +272,16 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             else   // the generic top-k kernel for any other expert and pick count, or unrenormalised weights
                 router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+        if (q8_experts_.bytes > 0) {
+            q8_routed_experts(q8_experts_, experts_, ids_, mixed_, T, (int) K, q8_expert_plan_, q8_expert_sync_,
+                              hit_xq_, hit_scratch_, parts_, cs);
+        } else {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) cpu::q2_blob_bytes(g.n_embd, g.n_ff),
+                               grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
+        }
         NativeSharedWeights nsw;
         nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
         nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
@@ -334,14 +350,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
-        if (T == 1 && screen_ != nullptr && diag_ == nullptr) {   // the screened whole vocabulary
+        if (T == 1 && screen_ != nullptr && diag_ == nullptr && standing_bias_ == nullptr) {   // the screened whole vocabulary
             basalt::kernels::q80_screen_top1(screen_, head_->weights(), xq_, (int) N, n_vocab_, screen_scr_, out_ids_, cs,
                                              nullptr, probs_, head_->planes());
             return true;
         }
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
         // another order: last bits)
-        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
+        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr && standing_bias_ == nullptr &&
             (head_->type() == 13
                  ? basalt::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
                                                    proxy_scratch_, cs)
@@ -352,11 +368,19 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
                                                    rows_mapped_)))
             return true;
-        if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
+        if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr && standing_bias_ == nullptr &&
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
-        if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
+        if (!q4_head_path_.empty()) {
+            // The full draft runs one row. Base logits come from the external head; context and added ids stay mapped.
+            native_mmvq(2, q4_, xq_, head_logits_, (int) N, (int) xbase_, T, cs);
+            if (nv > xbase_) {
+                w8a8_quantize(sample_, xq_, (int) N, T, cs);
+                w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_ + xbase_, (int) (nv - xbase_),
+                                xq_, T, head_logits_ + xbase_, cs);
+            }
+        } else if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
             w8a8_quantize(sample_, xq_, (int) N, T, cs);
             if (sub)
                 w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
@@ -381,6 +405,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (diag_ != nullptr && T == 1)   // the step's logits to the host, for the draft-tree study
             cudaMemcpyAsync(diag_ + (size_t) chain_j_ * (size_t) diag_stride_, head_logits_, (size_t) nv * sizeof(float),
                             cudaMemcpyDeviceToHost, cs);
+        if (standing_bias_ != nullptr) add_vocab_bias(head_logits_, T, (int) nv, standing_bias_, sub ? dvocab_ : nullptr, cs);
         if (sample_greedy_top_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, cs))
             return true;
         SamplerParams sp;

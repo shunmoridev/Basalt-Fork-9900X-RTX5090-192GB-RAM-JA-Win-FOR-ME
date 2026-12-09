@@ -162,6 +162,14 @@ int QfnEngine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    if (o.spec > basalt::kernels::kVerifySegMaxT && o.serve) {
+        if (n_stages > 1 || peer.valid() || !xpeers.empty() || g.n_expert_used * o.spec > basalt::kernels::kDmCap ||
+            (g.n_gdn_layers() > 0 && !basalt::kernels::dec_gdn_rec_supported((int) g.n_embd))) {
+            basalt::log::error("basalt serve", "wide solo verify needs one GPU and supported GDN and expert-plan geometry");
+            return 1;
+        }
+        ver.set_solo_cap(o.spec);
+    }
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(&native_head, n_vocab, err)) ||
@@ -197,6 +205,10 @@ int QfnEngine::init_verify() {
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
                           o.kv.c_str(), o.batch);
+    if (!o.standing_logit_bias.empty() && !ver.set_logit_bias(o.standing_logit_bias, err)) {
+        basalt::log::error("basalt serve", "%s", err.c_str());
+        return 1;
+    }
     if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             std::vector<basalt::core::SessionState*> ptrs;

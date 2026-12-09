@@ -78,5 +78,10 @@ constexpr int64_t kDraftCtxPickRows = 64;
 double ms_since(Clock::time_point t);
 basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
+bool expert_bytes(const FileRange& section, const ModelGeometry& g, uint64_t& bytes,
+                  basalt::kernels::NativeExpertLayout& q8, std::string& err);
+void q8_routed_experts(const basalt::kernels::NativeExpertLayout& layout, const uint8_t* experts,
+                      const int32_t* ids, const float* x, int rows, int k, basalt::kernels::DmPlan* plan,
+                      unsigned int* sync, void* xq, void* scratch, float* out, void* stream);
 
 }

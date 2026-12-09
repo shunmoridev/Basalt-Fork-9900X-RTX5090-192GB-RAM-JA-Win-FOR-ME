@@ -73,12 +73,23 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
         const bool has_dmtp = !srcs.dmtp.empty();
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
+        const bool dual = o.drafter == "dual" && (!o.spec_given || o.spec >= 2);
+        if (o.dual.context && (!o.serve || o.drafter != "dual"))
+            return fatal_start_error("--dual-router context needs --serve and --drafter dual");
+        if (dual && (!o.serve || !one_card || !has_mtp || srcs.dflash2.empty()))
+            return fatal_start_error("--drafter dual needs serving on one GPU and a pack with both MTP and DFlash2");
+        if (dual && o.dual.demote >= o.dual.promote)
+            return fatal_start_error("--dual-demote needs to be lower than --dual-promote");
+        if (o.think_temperatures.configured() && !o.serve)
+            return fatal_start_error("phase temperatures need --serve");
+        if (o.ja_anti_cn && (!o.serve || !one_card))
+            return fatal_start_error("--ja-anti-cn needs serving on one GPU");
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && one_card));
         // the pack's plain block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
         // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
         const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
+                           (dual || o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "dmtp") {
@@ -91,8 +102,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             o.dmtp = o.model;
             o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
         }
-        else if (block) o.dflash2 = o.model;
-        else if (has_mtp) o.mtp = o.model;
+        if (block) o.dflash2 = o.model;
+        if ((!block || dual) && has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {

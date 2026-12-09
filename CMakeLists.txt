@@ -1842,6 +1842,10 @@ target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 basalt_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+add_executable(draft_bias_parity tests/kernels/draft_bias_parity.cpp)
+target_include_directories(draft_bias_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(draft_bias_parity PRIVATE kernels kernels_tile ${_gpu_runtime_target})
+basalt_gpu_test(NAME draft_bias_parity COMMAND draft_bias_parity)
 # a pick's log probability and the row's likeliest tokens (row_logprobs) against a double CPU reference
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)
 target_include_directories(logprobs_parity PRIVATE ${_gpu_include_directories})
@@ -2141,6 +2145,14 @@ set_tests_properties(load_summary_test PROPERTIES TIMEOUT 60)
 
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)
 add_executable(engine_session_test tests/program/engine_session_test.cpp)
+add_executable(phase_temperature_test tests/program/phase_temperature_test.cpp)
+target_include_directories(phase_temperature_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(phase_temperature_test PRIVATE warnings)
+basalt_cpu_test(NAME phase_temperature_test COMMAND phase_temperature_test)
+add_executable(qwen4exp_dual_drafter_test tests/models/qwen4exp_dual_drafter_test.cpp)
+target_include_directories(qwen4exp_dual_drafter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(qwen4exp_dual_drafter_test PRIVATE warnings)
+basalt_cpu_test(NAME qwen4exp_dual_drafter_test COMMAND qwen4exp_dual_drafter_test)
 target_link_libraries(engine_session_test PRIVATE engine_session warnings)
 basalt_embed_manifest(engine_session_test)
 basalt_cpu_test(NAME engine_session_test COMMAND engine_session_test)
@@ -2234,6 +2246,11 @@ target_link_libraries(ppl_gate_test PRIVATE engine_session warnings)
 basalt_embed_manifest(ppl_gate_test)
 basalt_cpu_test(NAME ppl_gate_test COMMAND ppl_gate_test)
 set_tests_properties(ppl_gate_test PROPERTIES TIMEOUT 60)
+add_executable(semi_lossy_test tests/program/semi_lossy_test.cpp)
+target_include_directories(semi_lossy_test PRIVATE include)
+target_link_libraries(semi_lossy_test PRIVATE warnings)
+basalt_embed_manifest(semi_lossy_test)
+basalt_cpu_test(NAME semi_lossy_test COMMAND semi_lossy_test)
 
 # quality suite safetensors reader, Basalt row parser, KLD / top-1 / PPL / bootstrap math (CPU only)
 add_executable(quality_suite_test tests/program/quality_suite_test.cpp src/program/quality_suite.cpp)
@@ -2425,12 +2442,13 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
-add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/suffix_source.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
 target_include_directories(spec PUBLIC include)
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp
     tests/spec/suffix_drafter_test.cpp
+    tests/spec/suffix_source_test.cpp
     tests/spec/controller_test.cpp
     tests/spec/draft_policy_test.cpp)
   target_link_libraries(spec_tests PRIVATE spec)
@@ -2836,6 +2854,11 @@ if(BUILD_TESTING)
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
+  add_executable(mtp_q8_expert_parity tests/models/qwen4exp/kernels/mtp_q8_expert_parity.cpp)
+  target_include_directories(mtp_q8_expert_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mtp_q8_expert_parity PRIVATE model_qwen4exp ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mtp_q8_expert_parity COMMAND mtp_q8_expert_parity)
+  set_tests_properties(mtp_q8_expert_parity PROPERTIES TIMEOUT 120)
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
   endif()

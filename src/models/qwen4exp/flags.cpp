@@ -7,8 +7,10 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/program/semi_lossy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -62,6 +64,32 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
+    else if (a == "--dflash2-chain-conf") {
+        if (!program::parse_semi_lossy(args.next(a.c_str()), 1.0f, o.dflash2_chain_conf)) {
+            basalt::log::error("basalt", "--dflash2-chain-conf needs a finite number in [0, 1]");
+            code = 2;
+        }
+    }
+    else if (a == "--semi-lossy-target" || a == "--semi-lossy-conf") {
+        float& v = a == "--semi-lossy-target" ? o.semi_lossy_target : o.semi_lossy_conf;
+        if (!program::parse_semi_lossy(args.next(a.c_str()), 1.0f, v)) {
+            basalt::log::error("basalt", "%s needs a finite number in [0, 1]", a.c_str());
+            code = 2;
+        }
+    }
+    else if (a == "--semi-lossy-max-skip") {
+        if (!program::parse_semi_lossy(args.next(a.c_str()), program::kSemiLossyMaxSkip, o.semi_lossy_max_skip)) {
+            basalt::log::error("basalt", "%s needs an integer in [0, 8]", a.c_str());
+            code = 2;
+        }
+    }
+    else if (a == "--semi-lossy-scope") {
+        if (!program::parse_semi_lossy_scope(args.next("--semi-lossy-scope"), o.semi_lossy_scope)) {
+            basalt::log::error("basalt", "--semi-lossy-scope needs one of all, code, code-safe, code-tools");
+            code = 2;
+        }
+    }
+    else if (a == "--mtp-q4-head") o.mtp_q4_head = args.next("--mtp-q4-head");
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
     else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
@@ -78,11 +106,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
+    else if (a == "--ja-anti-cn") o.ja_anti_cn = true;
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
-        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dmtp") {
-            basalt::log::error("basalt", "--drafter: mtp, dflash2 or dmtp"); { code = 2; return true; }
+        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dmtp" && o.drafter != "dual") {
+            basalt::log::error("basalt", "--drafter: mtp, dflash2 dmtp or dual"); { code = 2; return true; }
         }
     }
     else if (a == "--dmtp-weights") {
@@ -91,6 +120,27 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             basalt::log::error("basalt", "--dmtp-weights: bf16 or nvfp4");
             { code = 2; return true; }
         }
+    }
+    else if (a == "--dual-router") {
+        const std::string_view mode = args.next("--dual-router");
+        if (mode == "context") o.dual.context = true;
+        else {
+            basalt::log::error("basalt", "--dual-router: expected context");
+            code = 2;
+        }
+    }
+    else if (a == "--dual-promote" || a == "--dual-demote" || a == "--dual-probe-after") {
+        const char* raw = args.next(a.c_str());
+        char* end = nullptr;
+        const float value = std::strtof(raw, &end);
+        const bool probe = a == "--dual-probe-after";
+        if (end == raw || *end != '\0' || !std::isfinite(value) ||
+            (probe ? value < 6 || value > 10000 || std::floor(value) != value : value < 1 || value > 8)) {
+            basalt::log::error("basalt", "%s needs %s", a.c_str(), probe ? "an integer in [6, 10000]" : "a number in [1, 8]");
+            code = 2;
+        } else if (probe) o.dual.probe_after = (int) value;
+        else if (a == "--dual-promote") o.dual.promote = value;
+        else o.dual.demote = value;
     }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
@@ -176,6 +226,10 @@ std::optional<int> finish_flags(Options& o) {
         o.resident_headroom = 0;
     }
     char effect[128];
+    if (o.semi_lossy_target > 0.0f)
+        o.lossy.push_back({"--semi-lossy-target", "DFlash2 can keep drafts within the target probability ratio"});
+    if (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0)
+        o.lossy.push_back({"--semi-lossy-conf", "DFlash2 can commit confident blocks before target comparison"});
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});

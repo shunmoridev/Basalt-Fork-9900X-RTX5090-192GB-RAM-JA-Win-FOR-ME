@@ -30,6 +30,7 @@ static bool draft_cost_on() {
 struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+    basalt::spec::SuffixOrigin suffix_origin = basalt::spec::SuffixOrigin::none;
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
@@ -58,12 +59,14 @@ struct SlotWin {
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
-void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+void Runtime::slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    w.suffix_origin = basalt::spec::SuffixOrigin::none;
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        const int prompt_limit = cap_prompt ? std::min(s.max_window(), limit) : s.max_window();
+        w.T = (int) std::min<int64_t>(prompt_limit, (int64_t) sl.pend.size());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -91,8 +94,13 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = 0;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int k = sl.sfx->propose(most - 1, sl.sbuf);
+        int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
+        const auto& sample = slot_sampling[(size_t) b];
+        const auto origin = (sample.greedy && !sl.phase_temperature.active() && (workspace_suffix || sl.shadow))
+            ? basalt::spec::offer_suffix(workspace_suffix.get(), sl.shadow ? &*sl.shadow : nullptr,
+                                         sl.sfx->history(), most - 1, sl.sbuf, k, w.match)
+            : basalt::spec::SuffixOrigin::none;
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
@@ -100,6 +108,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
+                w.suffix_origin = origin;
             }
         }
     }
@@ -109,6 +118,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    if (sl.phase_temperature.active()) {
+        sp.temperature = sl.phase_temperature.temperature();
+        sp.greedy = sp.temperature == 0.0f;
+    }
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
@@ -158,6 +171,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     if (!slot_window_accept(b, w)) return false;
     basalt::model::ModelSession* s = &slot_session(b);
     const Clock::time_point kept0 = Clock::now();
+    if (!w.line.empty()) s->draft_keep_pick(bs[(size_t) b].x, w.want > 0);
     if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
@@ -209,6 +223,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    a = sl.phase_temperature.prefix(out_.data(), a + 1) - 1;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {
@@ -290,8 +305,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
                 sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
                 break;
+            if (sl.phase_temperature.prefix(out_.data(), miss + 2) == miss + 1) break;
             a = miss + 1;
             while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+            a = sl.phase_temperature.prefix(out_.data(), a + 1) - 1;
             emit_a = a;
             scan_from = miss + 1;
         }
@@ -316,13 +333,17 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
+        sl.phase_temperature.commit(y);
         if (sl.sfx) sl.sfx->append(y);
+        if (sl.shadow) sl.shadow->emit(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
+    sl.suffix_hits.workspace += w.suffix_origin == basalt::spec::SuffixOrigin::workspace;
+    sl.suffix_hits.shadow += w.suffix_origin == basalt::spec::SuffixOrigin::shadow;
     w.kept = emitted;
     if (w.kept == 0) {
         // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
@@ -475,6 +496,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    slot_session(b).request_drafter_end();
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
@@ -513,6 +535,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
+    if (workspace_suffix || sl.shadow)
+        basalt::log::info("basalt suffix", "slot=%d workspace_hits=%d shadow_hits=%d",
+                          b, sl.suffix_hits.workspace, sl.suffix_hits.shadow);
+    sl.shadow.reset();
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
@@ -685,6 +711,8 @@ bool Runtime::drain_split_pipeline() {
         job->wins[k].round0 = job->t0;
         job->wins[k].solo = job->n_act == 1;
         if (!slot_window_accept(b, job->wins[k])) return false;
+        if (!job->wins[k].line.empty())
+            job->ss[k]->draft_keep_pick(bs[(size_t) b].x, job->wins[k].want > 0);
         kept.push_back(job->wins[k].kept);
         if (job->confident && job->wins[k].want > 0) job->wins[k].want = kSpecMax;
         else
@@ -744,7 +772,8 @@ bool Runtime::batch_round() {
         return false;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident,
+                                  bool single_row = false) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -754,6 +783,14 @@ bool Runtime::batch_round() {
         wins.resize(slots_in.size());
         rows.resize(slots_in.size());
         confident = false;
+        if (single_row) {
+            per_slot_cap = 1;
+            for (int i = 0; i < n_local; ++i) {
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], 1, /*cap_prompt=*/true);
+                rows[(size_t) i] = 1;
+            }
+            return;
+        }
         const BSlot& s0 = bs[(size_t) slots_in[0]];
         if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
@@ -851,6 +888,8 @@ bool Runtime::batch_round() {
             job.wins[k].round0 = job.t0;
             job.wins[k].solo = job.n_act == 1;
             if (!slot_window_accept(b, job.wins[k])) return false;
+            if (!job.wins[k].line.empty())
+                job.ss[k]->draft_keep_pick(bs[(size_t) b].x, job.wins[k].want > 0);
             kept.push_back(job.wins[k].kept);
             if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
             else
@@ -1071,13 +1110,19 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    // Some opt-in samplers need the draft-off window shape when requests share a verifier.
+    const bool exact_sampled_batch = n_act > 1 && !slot_session(act[0]).batch_sampled_drafts() &&
+        std::any_of(act.begin(), act.end(), [&](int b) {
+            const auto& sp = slot_sampling[(size_t) b];
+            return bs[(size_t) b].phase_temperature.active() || (!sp.greedy && sp.temperature > 0.0f);
+        });
+    const bool spec = !exact_sampled_batch && (!measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act));
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, exact_sampled_batch);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
@@ -1212,6 +1257,7 @@ bool Runtime::batch_round() {
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            if (!wins[i].line.empty()) slot_session(act[i]).draft_keep_pick(bs[(size_t) act[i]].x, wins[i].want > 0);
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));

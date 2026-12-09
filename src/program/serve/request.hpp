@@ -16,6 +16,7 @@ protected:
     using BSlot = Runtime::BSlot;
     using SlotHeld = Runtime::SlotHeld;
     bool geni{};
+    bool prewarm{};
     char* endp{};
     long long max_new{};
     float req_temperature{};
@@ -51,6 +52,10 @@ protected:
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
+    float req_semi_lossy_target{}, req_semi_lossy_conf{};
+    SemiLossyScope req_semi_lossy_scope{};
+    int req_semi_lossy_max_skip{};
+    bool req_semi_lossy_prefix{};
     int req_ppl{};
     int req_ppl_t{};
     long long req_score{};
@@ -58,6 +63,9 @@ protected:
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
+    const std::vector<float>& logit_bias() const {
+        return req_bias_present ? req_bias : runtime_.o.standing_logit_bias;
+    }
     std::string emb_path{};
     std::vector<int64_t> ids{};
     std::string pe{};
@@ -114,6 +122,7 @@ protected:
 
     // per-request sampling (greedy when temperature is absent)
     basalt::kernels::SamplerParams req_sp{};
+    basalt::program::ThinkTemperature phase_temperature;
     bool cancelled{};
     std::vector<int32_t> window{};
     std::vector<int32_t> outv{};
@@ -129,6 +138,17 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    float req_dflash2_chain_conf{};
+    int wide_windows_gt8{};
+    struct Dflash2ChainStats {
+        int offered = 0, b1_rows = 0, b2_rows = 0, b1_acc = 0, b2_acc = 0;
+    } df2_chain_stats;
+    struct SemiLossyStats {
+        bool enabled = false;
+        int relaxed = 0, skipped_blocks = 0, skipped_tokens = 0, catchups = 0;
+        int scope_blocked = 0, guard_blocked = 0, loop_blocked = 0;
+        double catchup_ms = 0.0, verify_ms = 0.0, draft_ms = 0.0, target_ms = 0.0;
+    } semi_lossy_stats;
     double decode_ms{};
     Clock::time_point d0{};
     int64_t fresh{};
@@ -171,7 +191,7 @@ protected:
     virtual Flow decode() = 0;
     bool leave_in_slot();
     Flow complete();
-    template <class B> Flow decode_loop(B& b);
+    template <bool SemiLossy, class B> Flow decode_loop(B& b);
     virtual bool parse_begin() { return true; }
     virtual float default_relax() const { return 0.0f; }
     // ---- the end of a request
@@ -182,6 +202,8 @@ protected:
     virtual void slot_state_back(int) {}
     virtual bool slot_draft_keep(int) { return true; }
     virtual void slot_set_sampling(int) {}
+    virtual void draft_keep_pick(int32_t, bool) {}
+    virtual void request_drafter_end() {}
     virtual void slot_init(BSlot&) {}
     virtual bool slot_leave() { return true; }
     virtual void report_request(const DoneCounts&) {}

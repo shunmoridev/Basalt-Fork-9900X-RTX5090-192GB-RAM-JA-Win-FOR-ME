@@ -12,10 +12,10 @@ and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations
 
-import contextlib
+import tempfile
 import json
 import math
-import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +25,7 @@ from dfly_attach import read_header
 SECTION = "dflash2"
 
 
-@contextlib.contextmanager
+@contextmanager
 def staged_file(folder: Path, prefix: str):
     """A temporary file in `folder` for a section's bytes, read back by name once written.  The caller closes it before
     that read: Windows refuses to open a NamedTemporaryFile a second time while it is open with delete on close.  It is
@@ -106,6 +106,15 @@ def write_section(path: Path, tensors: dict, out) -> None:
         at += len(blob)
 
 
+@contextmanager
+def staged_section(source: Path, record: dict, *, directory=None):
+    with staged_file(directory, ".dflash2-") as stream:
+        write_section(source, record["tensors"], stream)
+        record["bytes"] = stream.tell()
+        stream.close()
+        yield Path(stream.name)
+
+
 def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -> dict:
     """meta.dflash2 for the drafter's file and config, checked against the target's widths."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
@@ -184,13 +193,10 @@ def add_dflash2(a, source_record=None) -> None:
                          int(kv["qwen4exp.block_count"]))
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
-    with staged_file(pack.parent, ".dflash2-") as tmp:
-        write_section(src, rec["tensors"], tmp)
-        rec["bytes"] = tmp.tell()
-        tmp.close()
+    with staged_section(src, rec, directory=pack.parent) as tmp:
         meta["dflash2"] = rec
         try:
-            append_section(str(pack), SECTION, tmp.name, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+            append_section(str(pack), SECTION, str(tmp), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
         except (ValueError, FileExistsError) as e:
             die(str(e))
     m = ModelFile(str(pack))

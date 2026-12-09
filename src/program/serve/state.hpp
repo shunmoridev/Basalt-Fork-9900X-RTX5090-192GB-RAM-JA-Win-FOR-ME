@@ -31,6 +31,7 @@
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
+#include "basalt/spec/suffix_source.hpp"
 
 #include <cuda_runtime.h>
 
@@ -106,6 +107,7 @@ public:
     int announce();
     // ---- start and end
     virtual int init_before_input() = 0;
+    int init_text_features();
     virtual int init_after_input() = 0;
     virtual void after_input_start() {}
     virtual void print_info() = 0;   // the INFO line
@@ -151,7 +153,9 @@ public:
     void parking_admitted();
     /// capture_admit, then refuse_parking or parking_admitted by its verdict.
     bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
-    virtual bool park_current(size_t held, int64_t kept) = 0;
+    /// Parks the outgoing conversation with its checkpoints. One that `stays` refuses leaves the session for the parked copy
+    /// (moved, not copied): for a checkpoint the request drops right after anyway. Null: every checkpoint stays.
+    virtual bool park_current(size_t held, int64_t kept, const std::function<bool(const ConvCheckpoint&)>& stays) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
@@ -345,6 +349,7 @@ public:
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
     basalt::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
+    std::unique_ptr<basalt::spec::SuffixSource> workspace_suffix;
     /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.
     std::string_view token_bytes(int32_t id) const {
         return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size() ||
@@ -383,6 +388,7 @@ public:
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
+    std::atomic<bool> reader_done_{};   // the reader thread has left its loop
     std::mutex in_mu{};
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
@@ -395,6 +401,7 @@ public:
     std::string line{};
     // ---- the slots: the slots of the batch windows
     struct BSlot {
+        basalt::program::ThinkTemperature phase_temperature;
         bool active = false, stop = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
@@ -440,6 +447,8 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        std::optional<basalt::spec::ThinkShadow> shadow;
+        basalt::spec::SuffixHits suffix_hits;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
@@ -500,7 +509,7 @@ public:
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
-    void slot_window_begin(int b, SlotWin& w, int limit);
+    void slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt = false);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the

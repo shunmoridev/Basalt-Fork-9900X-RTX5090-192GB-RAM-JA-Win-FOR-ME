@@ -8,6 +8,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include "qfn_read.hpp"
+#include <fstream>
 
 #include <utility>
 
@@ -42,11 +44,11 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
             basalt::core::gpu_mem_info(&fb, &tb);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
-            fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
+            fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) solo_graph_bytes(ver.solo_max_t())) && graph_room(solo_graph_bytes(ver.solo_max_t()), e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
                 e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +
-                    std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
+                    std::to_string(solo_graph_bytes(ver.solo_max_t()) >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
         if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
@@ -110,9 +112,8 @@ void QfnEngine::solo_leave(std::string& e) {
 }
 
 Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
-    if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
+    if (r.n_tokens < 1 || r.n_tokens > ver.solo_max_t()) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
@@ -188,7 +189,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     // not with rotated K/V, whose window then never gets past its first layer
     solo_early_ = false;
     solo_early_err_.clear();
-    if (((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
+    if (((df_on && !dual_on() && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
@@ -206,6 +207,17 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
+    if (!o.diag_dump.empty()) {
+        if (multi_gpu || !native_head.i8()) return {Status::Error, "prehead dump: requires a single GPU and head_i8"};
+        if (!dump_prehead(o.diag_dump, ver.prehead_rows(), ver.stream(), r.tokens, r.pos, r.n_tokens, g.n_embd, true, e))
+            return {Status::Error, e};
+        std::vector<float> logits((size_t) n_vocab);
+        if (!ver.copy_logits(r.n_tokens - 1, logits.data())) return {Status::Error, "prehead dump: could not read logits"};
+        std::ofstream out(o.diag_dump + "/prehead-logits.f32", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        out.close();
+        if (!out) return {Status::Error, "prehead dump: could not write verifier logits"};
+    }
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
@@ -217,7 +229,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 
 // the rows the request keeps: the draft length rule learns from them, then they commit: the commit graph goes out once the
 // drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
-Result QfnEngine::solo_kept(int keep) {
+Result QfnEngine::solo_kept(QfnSession& session, int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
@@ -226,28 +238,50 @@ Result QfnEngine::solo_kept(int keep) {
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
+    if (dual_on()) {
+        session.dual_verified(keep, solo_T_, solo_own_, solo_conf_, solo_pos_);
+        if (!session.dual_.block() && session.dual_draft_next_) {
+            session.dual_pick_ = -1;   // the MTP proposal will write these rows directly
+        } else if (!session.dual_keep(ver.final_R_all(), solo_out, keep, solo_pos_, e)) {
+            return {Status::Error, e};
+        }
+        session.dual_draft_next_ = false;
+    }
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
-        return {Status::Error, e};
+    if (df_on && !solo_early_) {
+        const int slot = session.slot();
+        const cudaStream_t stream = ver.stream();
+        const bool ok = dual_on() && !session.dual_.block()
+                            ? dflash2.defer_taps(slot, 0, keep, solo_pos_, stream, e)
+                            : (!dual_on() || dflash2.flush_taps(slot, stream, e)) &&
+                                  dflash2.commit(0, slot, 0, keep, solo_pos_, stream, e);
+        if (!ok) return {Status::Error, e};
+    }
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
 
 // the draft layer takes the window's rows and drafts on from the last row kept
-Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
+Result QfnEngine::solo_draft(QfnSession& session, int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
     if (dm_on) return solo_draft_dmtp(anchor, pos);
-    if (df_on) return solo_draft_block(anchor, pos);
+    if (dual_on()) session.dual_.proposed();
+    if (df_on && (!dual_on() || session.dual_.block())) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
-    mtp.set_cum_th(solo_cum_.th());
-    mtp.set_host_th(solo_cum_.th());
-    if (solo_rule_on_) {
+    if (dual_on()) {
+        mtp.trim_deferred(session.dual_store(), solo_pos_);
+        if (!mtp.flush(session.dual_store(), e)) return {Status::Error, e};
+    }
+    const float threshold = dual_on() ? session.dual_cum().th() : solo_cum_.th();
+    mtp.set_cum_th(threshold);
+    mtp.set_host_th(threshold);
+    if (solo_rule_on_ && !dual_on()) {
         // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
         // window's rows (timed from window start to window start, a window's drafts would price the one before it)
         const auto now = std::chrono::steady_clock::now();
@@ -280,12 +314,25 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     std::string ce;
     bool flushed = true;
+    const float* rows = ver.final_R_all();
+    int width = dual_on() ? solo_kept_ : solo_T_;
+    int first = 0;
+    if (width > basalt::kernels::kVerifySegMaxT) {
+        // MTP's graphs take narrow windows. Advance its K/V through the earlier kept rows first.
+        first = std::max(0, solo_kept_ - basalt::kernels::kVerifySegMaxT);
+        const int store = batch_spec ? session.slot() : mtp.main_store();
+        if (first > 0 && !mtp.catch_up(store, rows, solo_out, first, solo_pos_, e))
+            return {Status::Error, e};
+        rows += (size_t) first * g.hc * g.n_embd;
+        width = solo_kept_ - first;
+    }
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
         if (hook != nullptr) (*hook)();
         rank_ahead();   // the host waits on the drafts from here
     });
-    const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
+    const bool drafted = mtp.draft_from(rows, width, solo_out + first, solo_pos_ + first, a - first,
+                                       solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
     mtp.set_rule(nullptr);   // (a batch window's chains keep the threshold)
     if (!drafted) return {Status::Error, e};
@@ -376,6 +423,58 @@ Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);
     return {};
+}
+
+int QfnSession::stale_draft_rows() const {
+    return semi_lossy_drafts() && solo_now() && e_.slots_running_ <= 1 && !e_.multi_gpu && !e_.mtp_on
+               ? e_.dflash2.drafts() : 0;
+}
+
+int QfnSession::confident_draft_rows() const {
+    return e_.df_on && solo_now() && e_.slots_running_ <= 1 && !e_.multi_gpu && (!e_.dual_on() || dual_.block())
+               ? e_.dflash2.drafts() : 0;
+}
+
+Result QfnSession::draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf,
+                               int& n, bool chain) {
+    const int rows = chain ? confident_draft_rows() : stale_draft_rows();
+    if (rows == 0 || grounded != e_.solo_pos_ + e_.solo_kept_ ||
+        (chain && (e_.solo_n_ != rows || pos - grounded != rows)))
+        return {Status::Error, "qwen4exp: the chain must start at the last kept window"};
+    const cudaStream_t stream = e_.ver.stream();
+    std::string err;
+    if (!e_.dflash2.draft_stale(b_, anchor, pos, grounded, stream, err))
+        return {Status::Error, err};
+    n = e_.dflash2.take(stream, ids, conf, rows);
+    if (cudaStreamQuery(stream) != cudaSuccess)
+        return {Status::Error, "qwen4exp: reading the chained draft failed"};
+    if (chain) {
+        std::copy_n(conf, n, e_.solo_conf_ + e_.solo_n_);
+        e_.solo_n_ += n;
+    }
+    return {};
+}
+
+Result QfnSession::draft_catchup(const basalt::model::PrefillRequest& r) {
+    std::string err;
+    if (stale_draft_rows() == 0 || r.n_tokens < 1 || r.pos != e_.solo_pos_ + e_.solo_kept_)
+        return {Status::Error, "qwen4exp: invalid draft catch-up range"};
+    if (!e_.ver.wait_commit(err)) return {Status::Error, err};
+    const bool keep = std::exchange(e_.keep_own_, true);
+    catchup_owns_buffers_ |= !keep;
+    const bool read = e_.slot_read(b_, r, err) == 0;
+    std::string cleanup;
+    std::vector<uint32_t> hist;
+    int64_t hist_tokens = 0;
+    const bool restored = e_.read_finish(b_, hist, hist_tokens, cleanup);
+    e_.keep_own_ = keep;
+    if (!read) return {Status::Error, err};
+    if (!restored) return {Status::Error, cleanup};
+    return {};
+}
+
+void QfnSession::draft_catchup_end() {
+    if (std::exchange(catchup_owns_buffers_, false)) e_.release_kept_own();
 }
 
 Result QfnEngine::slot_bias(int b, const float* bias) {

@@ -12,8 +12,11 @@
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/gpu_select.hpp"
+#include "basalt/program/think_temperature.hpp"
 
 namespace basalt::program {
+
+enum class SemiLossyScope : uint8_t { All, Code, CodeSafe, CodeTools };
 
 /// The context of every model without --max-context.
 inline constexpr int64_t kDefaultContext = 8192;
@@ -35,6 +38,13 @@ struct CommonOptions {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    ThinkTemperatures think_temperatures;
+    float semi_lossy_target = 0.0f;
+    float dflash2_chain_conf = 0.0f;
+    SemiLossyScope semi_lossy_scope = SemiLossyScope::All;
+    float semi_lossy_conf = 0.0f;
+    int semi_lossy_max_skip = 0;
+    std::vector<float> standing_logit_bias;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
     std::vector<std::string> native_shards;
     int pool_workers = 0;         ///< >0 = the user's worker count; otherwise the start-up pick
@@ -121,6 +131,10 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    std::string workspace_suffix_dir;
+    int64_t workspace_suffix_mib = 32;
+    bool think_shadow_suffix = false;
+    bool prompt_prewarm = false;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

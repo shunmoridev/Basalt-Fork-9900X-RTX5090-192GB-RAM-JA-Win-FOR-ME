@@ -7,7 +7,25 @@
 
 namespace basalt::models::qwen4exp {
 
+struct DualDraftOptions {
+    float promote = 2.35f;
+    float demote = 2.25f;
+    int probe_after = 24;
+    bool context = false;
+    float retain_mtp = 3.2f;
+    float code_ratio = 0.65f;
+    float code_min_mean = 1.80f;
+    float code_max_mean = 3.15f;
+    int code_dwell = 2;
+    float kana_ratio = 0.35f;
+    float kana_promote_bonus = 0.35f;
+    int kana_cooldown = 2;
+};
+
 struct Options : CommonOptions {
+    DualDraftOptions dual;
+    std::vector<uint8_t> dual_token_classes;   ///< CPU-only router table, built from the loaded pack
+    bool ja_anti_cn = false;
     /// The forms the pack's weights are in, from its sections (qfn_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
@@ -101,6 +119,7 @@ struct Options : CommonOptions {
     std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
     std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    std::string mtp_q4_head;      ///< optional Q4_0 rows in the pack's base draft vocabulary order
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {
         return !mtp.empty() && mtp_window > 0 ? mtp_window + 64 : 0;

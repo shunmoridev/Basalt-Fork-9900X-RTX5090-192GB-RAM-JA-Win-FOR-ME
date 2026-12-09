@@ -602,8 +602,9 @@ private:
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
-    basalt::model::Result solo_kept(int keep);
-    basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
+    basalt::model::Result solo_kept(QfnSession& session, int keep);
+    basalt::model::Result solo_draft(QfnSession& session, int32_t anchor, int64_t pos, int n);
+    bool dual_on() const { return df_on && mtp_on; }
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
@@ -612,7 +613,7 @@ private:
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_out[basalt::kernels::kVerifySoloMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};

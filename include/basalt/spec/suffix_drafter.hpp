@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace basalt::spec {
@@ -42,6 +43,7 @@ public:
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
+    std::span<const int32_t> history() const { return hist_; }
 
 private:
     struct Slot {

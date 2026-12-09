@@ -1,6 +1,7 @@
 // src/program/serve/request_parse.cpp - request parse operations.
 #include "request.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/program/semi_lossy.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
@@ -50,6 +51,12 @@ Flow Request::parse() {
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
+    req_semi_lossy_target = runtime_.o.semi_lossy_target;
+    req_dflash2_chain_conf = runtime_.o.dflash2_chain_conf;
+    req_semi_lossy_scope = runtime_.o.semi_lossy_scope;
+    req_semi_lossy_conf = runtime_.o.semi_lossy_conf;
+    req_semi_lossy_max_skip = runtime_.o.semi_lossy_max_skip;
+    req_semi_lossy_prefix = false;
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed
     req_ppl = -1;
@@ -82,6 +89,7 @@ Flow Request::parse() {
                 else { std::printf("ERR script_filter: expected off, auto, or ban-cjk\n"); return Flow::next; }
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "prewarm") prewarm = tok.substr(eq + 1) == "1";
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
@@ -104,6 +112,32 @@ Flow Request::parse() {
             else if (key == "sm_c") req_smooth_curve = fv;
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
             else if (key == "relax") req_relax = fv;
+            // A wire override can tune an experiment enabled by the operator.
+            else if (key == "dflash2_chain_conf" && runtime_.o.dflash2_chain_conf > 0.0f) {
+                const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);
+                if (!parse_semi_lossy(value, 1.0f, req_dflash2_chain_conf)) {
+                    std::printf("ERR invalid dflash2_chain_conf\n");
+                    return Flow::next;
+                }
+            }
+            else if (key == "semi_lossy_target" || key == "semi_lossy_conf" || key == "semi_lossy_max_skip" ||
+                     key == "semi_lossy_prefix" || key == "semi_lossy_scope") {
+                const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);
+                bool valid = true;
+                if (key == "semi_lossy_target" && runtime_.o.semi_lossy_target > 0.0f)
+                    valid = parse_semi_lossy(value, 1.0f, req_semi_lossy_target);
+                else if (key == "semi_lossy_scope" && runtime_.o.semi_lossy_target > 0.0f)
+                    valid = parse_semi_lossy_scope(value, req_semi_lossy_scope);
+                else if (runtime_.o.semi_lossy_conf > 0.0f && runtime_.o.semi_lossy_max_skip > 0) {
+                    if (key == "semi_lossy_conf") valid = parse_semi_lossy(value, 1.0f, req_semi_lossy_conf);
+                    if (key == "semi_lossy_max_skip") valid = parse_semi_lossy(value, kSemiLossyMaxSkip, req_semi_lossy_max_skip);
+                    if (key == "semi_lossy_prefix") {
+                        valid = value == "0" || value == "1";
+                        req_semi_lossy_prefix = value == "1";
+                    }
+                }
+                if (!valid) { std::printf("ERR invalid %s\n", key.c_str()); return Flow::next; }
+            }
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
@@ -167,6 +201,9 @@ Flow Request::parse() {
         if (!slots_ok) bias_error = "continuous batching is not supported";
         const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
         if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
+        const auto& standing = runtime_.o.standing_logit_bias;
+        if (!standing.empty())
+            for (size_t i = 0; i < req_bias.size(); ++i) req_bias[i] += standing[i];
     }
 
     if (geni && endp != nullptr) {
@@ -211,6 +248,11 @@ Flow Request::parse() {
     if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
         const char* why = !pe.empty() ? pe.c_str() : (max_new >= 1 && ids_ok && ids.empty() ? "prompt is empty" : "max_new");
         std::printf("ERR bad request: %s\n", why);
+        return Flow::next;
+    }
+    if (prewarm && (!runtime_.o.prompt_prewarm || runtime_.o.prompt_cache == 0 || runtime_.o.batch > 1 ||
+                    geni || max_new != 1 || ids.size() < 2)) {
+        std::printf("ERR prewarm needs an enabled single-slot text prompt cache and at least two tokens\n");
         return Flow::next;
     }
     n = (int64_t) ids.size();

@@ -45,6 +45,7 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 bool QfnEngine::zero_slot(int b, std::string& e) {
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
+    if (dual_on()) dflash2.reset_taps(b, 0);
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -297,6 +298,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    if (dual_on()) dflash2.reset_taps(b, pos);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
@@ -521,6 +523,10 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (dual_on()) {
+        dflash2.trim_taps(b, r.pos);
+        if (!dflash2.flush_taps(b, ver.stream(), e, 1)) return 1;
+    }
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
@@ -623,6 +629,11 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
+        if (dual_on()) {
+            const int store = batch_spec ? b : mtp.main_store();
+            mtp.trim_deferred(store, r.pos);
+            if (!mtp.flush(store, e)) return 1;
+        }
         if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
