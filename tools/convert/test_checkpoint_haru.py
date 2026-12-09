@@ -145,8 +145,9 @@ class HaruTest(unittest.TestCase):
                     stem = p + f"mlp.experts.{e}.{proj}_proj."
                     tensors[stem + "weight"] = ("U8", (rows, cols//2), bytes([0xab]) * (rows*cols//2))
                     tensors[stem + "weight_scale"] = ("F8_E4M3", (rows, cols//16), bytes([56]) * (rows*cols//16))
-                    for k in ("input_scale", "weight_scale_2"):
-                        tensors[stem + k] = ("F32", (), np.float32(0.5).tobytes())
+                    tensors[stem + "weight_scale_2"] = ("F32", (), np.float32(0.5).tobytes())
+                    act = 0.25 * (e + 1) if proj != "down" else 1e-7 * (e + 1)
+                    tensors[stem + "input_scale"] = ("F32", (), np.float32(act).tobytes())
             shard = d / "model-00001-of-00001.safetensors"
             write_safetensors(shard, tensors)
             pack = d / "test.basalt"
@@ -167,6 +168,8 @@ class HaruTest(unittest.TestCase):
                 return dense[t["offset"]:t["offset"] + t["bytes"]]
 
             self.assertEqual(data("blk.0.exp_probs_b.bias"), tensors[p + "mlp.expert_bias"][2])
+            self.assertEqual(data("blk.0.exp_act_gu.scale"), np.array([0.25, 0.5], "<f4").tobytes())
+            self.assertEqual(data("blk.0.exp_act_down.scale"), np.array([1e-7, 2e-7], "<f4").tobytes())
             self.assertEqual(data("haru.model_audio_proj.fc2.weight"), tensors["model_audio_proj.fc2.weight"][2])
             self.assertEqual(data("haru.latent_bias"), tensors["latent_bias"][2])
             rows = np.frombuffer(tensors["lm_head.weight"][2], "<u2").reshape(vocab, h)

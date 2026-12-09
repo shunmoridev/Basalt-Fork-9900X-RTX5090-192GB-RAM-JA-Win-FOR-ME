@@ -69,6 +69,9 @@ struct Layer {
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
     const float* router_bias = nullptr;   ///< [moe_experts], selection only
+    /// [moe_experts] each: a quantization-aware trained pack's expert input scales (gate/up, down); with them the experts'
+    /// inputs are NVFP4-quantized as in training (kernels::moe::fake_quant_pairs / fake_quant_h), without them W4A16
+    const float *act_gu = nullptr, *act_down = nullptr;
     int tier_layer = -1;   ///< index in Options::expert_tier
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
