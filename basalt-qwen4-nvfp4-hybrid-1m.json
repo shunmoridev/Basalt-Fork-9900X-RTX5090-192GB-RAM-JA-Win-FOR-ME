@@ -23,7 +23,7 @@
   },
   "models": [
     {
-      "model": "U:/AI/Strata-data/basalt/stage1/Qwen4-35B-A3B-NVFP4-Stage1-P5DF2-P5MTP-JA75K.basalt",
+      "model": "models/Qwen4-35B-A3B-NVFP4-Stage1-P5DF2-P5MTP-JA75K.basalt",
       "alias": "qwen4-nvfp4-hybrid"
     }
   ]
