@@ -14,3 +14,13 @@ __pycache__/
 /mtp/
 /.ccache/
 .DS_Store
+/agent-reports/
+.claude/
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.jsonl
