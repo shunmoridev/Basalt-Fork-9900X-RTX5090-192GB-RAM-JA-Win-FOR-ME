@@ -179,7 +179,7 @@ int main() {
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
-    for (const int HV : {48, 64}) {   // gating projection against a double reference for full and ragged chunks
+    for (const int HV : {48, 64}) {   // Tc covers full and ragged chunks.
         const int width = HV == 48 ? H : 3072, N = 2 * HV;
         std::vector<uint16_t> w((size_t) N * width);
         for (auto& v : w) v = bf(0.02f * nd(rng));

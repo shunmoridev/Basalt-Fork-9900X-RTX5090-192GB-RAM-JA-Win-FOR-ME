@@ -1,4 +1,4 @@
-"""CPU converter tests. The published header inventories and three real experts are optional fixtures."""
+"""Optional fixtures: published shard headers and three real experts."""
 import json
 import os
 import subprocess
@@ -33,7 +33,6 @@ class HaruTest(unittest.TestCase):
                 continue
             a, b = v["data_offsets"]
             ck.t[k] = (SAMPLE, start + a, v["dtype"], v["shape"], b - a)
-        # Feed the production writer a three-entry layer with sample expert 255 in slot 2.
         plan = M.MoePlan.__new__(M.MoePlan)
         plan.ck, plan.n_expert, plan.nvfp4_layers = ck, 3, {0}
         plan.experts = {0: "lm.layers.0."}
@@ -174,7 +173,6 @@ class HaruTest(unittest.TestCase):
             self.assertEqual(data("haru.latent_bias"), tensors["latent_bias"][2])
             rows = np.frombuffer(tensors["lm_head.weight"][2], "<u2").reshape(vocab, h)
             self.assertEqual(data(M.HaruPlan.CONTROL_ROWS), rows[[7, 9]].tobytes())
-            # The fallback must select the gate and up row slices of the right expert.
             tensors = {k: v for k, v in tensors.items() if ".experts." not in k}
             bf(p + "mlp.experts.gate_up_proj", (2, 2 * ff, h))
             bf(p + "mlp.experts.down_proj", (2, h, ff))

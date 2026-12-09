@@ -69,8 +69,7 @@ struct Layer {
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
     const float* router_bias = nullptr;   ///< [moe_experts], selection only
-    /// [moe_experts] each: a quantization-aware trained pack's expert input scales (gate/up, down); with them the experts'
-    /// inputs are NVFP4-quantized as in training (kernels::moe::fake_quant_pairs / fake_quant_h), without them W4A16
+    /// Per-expert gate/up and down scales [moe_experts] reproduce training-time NVFP4 inputs. Without them, use W4A16.
     const float *act_gu = nullptr, *act_down = nullptr;
     int tier_layer = -1;   ///< index in Options::expert_tier
     const uint8_t* experts = nullptr;
@@ -194,8 +193,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 /// of the whole context (true without). Sessions cost the pool nothing idle: running ones are admitted by its pages, and the
 /// newest give way to a conversation the pool cannot otherwise hold (preemption).
 bool room_for_session(Model& m, uint64_t reserve);
-/// Device memory size_kv_pool leaves free beside the reserve (the engine's later allocations, the prompt workspace not yet
-/// placed); an expert tier sized before the pool must leave it too.
+/// Bytes beyond the KV reserve for later allocations and any pending prompt workspace. Expert tiers must leave these free.
 uint64_t kv_pool_spare(const Model& m);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
@@ -234,8 +232,7 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
-/// Device bytes the routed experts' scratch takes (a prompt chunk's and the decode window's, for `sessions` sessions);
-/// `tiered`: with an expert tier's staging room. 0 for a model without routed experts.
+/// Prompt and decode scratch bytes for routed experts across `sessions`, including staging if `tiered`. Zero without routed experts.
 uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);

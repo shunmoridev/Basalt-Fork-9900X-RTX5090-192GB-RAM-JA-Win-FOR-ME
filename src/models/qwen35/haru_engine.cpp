@@ -1,5 +1,4 @@
-// basalt-haru: one Haru conversation's backbone behind a binary pipe, for serve/haru (the Python side owns the codec, the
-// audio head, the prompt and the sampling). It loads a qwen35moe pack with Haru's tensors and answers frames in order:
+// One Haru Qwen35MoE conversation per pipe. serve/haru owns the codec, audio head, prompt and sampling.
 //
 //   start   -> "HARU", int32 hidden, int32 vocab, int32 pad id, int32 eop id, int32 max context
 //   'F'     <- int32 n, int32 tokens[n], uint8 has_extra, [f32 extra[n][hidden]], uint8 want_logits
@@ -7,11 +6,11 @@
 //              [f32 logits[vocab] with the PAD and EOP entries replaced by control]
 //   'R'     <- (the next frame starts the conversation again at position 0) -> uint8 0
 //   'Q'     <- quit
-//   a refused frame (past the context, a token outside the vocabulary, an engine error) -> uint8 1, int32 length, the
-//   message; its rows were read whole, and the conversation starts again at position 0.
+//   refused 'F' (context, token or engine error) -> uint8 1, int32 message length, message bytes
+//   Refusal consumes the whole frame and resets the position to 0.
 //
-// The rows of a frame are appended at the conversation's position; their outputs are the last row's. All values are
-// little-endian. Only the replies reach the standard output: anything else printed there goes to stderr.
+// Frames append in order and return the last row's outputs. All values are little-endian.
+// stdout carries only replies. Other output goes to stderr.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
@@ -27,8 +26,8 @@
 using namespace basalt;
 
 namespace {
-std::FILE* g_out = nullptr;   ///< the replies' stream; stdout itself goes to stderr
-constexpr int32_t kMaxRows = 1 << 20;   ///< the rows one frame may carry (a sanity bound on the length field)
+std::FILE* g_out = nullptr;
+constexpr int32_t kMaxRows = 1 << 20;
 
 bool read_all(void* p, size_t n) { return n == 0 || std::fread(p, 1, n, stdin) == n; }
 void write_all(const void* p, size_t n) {
@@ -77,7 +76,7 @@ int main(int argc, char** argv) {
     }
     int32_t ids[2] = {-1, -1};
     {
-        const GgufFile gg(pack);   // the speech control ids the converter wrote
+        const GgufFile gg(pack);
         const char* keys[2] = {"haru.pad_token_id", "haru.eop_token_id"};
         for (int k = 0; k < 2; ++k)
             if (const auto* v = gg.get(keys[k]); v && v->type == MetaType::U64) ids[k] = (int32_t) v->u;
@@ -136,7 +135,7 @@ int main(int argc, char** argv) {
         if (!read_all(tokens.data(), (size_t) n * 4) || !get(has_extra)) return 5;
         extra.resize(has_extra ? (size_t) n * H : 0);
         if (!read_all(extra.data(), extra.size() * 4) || !get(want_logits)) return 5;
-        if (pos + n > max_context) {   // the whole frame is read: refuse it and stay in step with the caller
+        if (pos + n > max_context) {   // Consume the full frame before refusal to preserve framing.
             const std::string why = "the frame passes the context: " + std::to_string(pos + n) + " of " + std::to_string(max_context) + " positions";
             pos = 0;
             refuse(why);

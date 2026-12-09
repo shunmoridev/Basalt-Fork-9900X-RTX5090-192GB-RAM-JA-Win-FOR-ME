@@ -1,4 +1,4 @@
-"""Cheap deterministic substitute for lane C's per-conversation audio API."""
+"""Deterministic per-conversation audio for tests."""
 import math
 
 import torch

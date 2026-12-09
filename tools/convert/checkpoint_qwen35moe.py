@@ -243,8 +243,7 @@ class HaruPlan(MoePlan):
         super().__init__(ck, head, headers_only=headers_only)
         self.tensors.update((t.name, t) for t in self.extra.values())
         self.tensors[self.CONTROL_ROWS] = Q.Tensor(self.CONTROL_ROWS, "BF16", "lm_head.weight", "id", [hidden, 2])
-        # Quantization-aware training quantized the experts' inputs too: keep each expert's input scale (gate and up
-        # share one) so the engine quantizes the inputs the same way.
+        # QAT uses per-expert input scales. Gate and up share one.
         self.act_scales = {}
         for layer in sorted(l for l in self.nvfp4_layers if l < self.n_layers):
             for role, projs in (("gu", ("gate_proj", "up_proj")), ("down", ("down_proj",))):
@@ -280,7 +279,7 @@ class HaruPlan(MoePlan):
             return b"".join(rows)
         t = self.tensors[name]
         if t.src in self.extra and not self.ck.t[t.src][3]:
-            # Pack scalar buffers as one BF16 element in the tensor directory.
+            # Tensor directory scalars occupy one BF16 element.
             return self.ck.raw(t.src).tobytes()
         return super().float_bytes(name)
 
@@ -292,7 +291,7 @@ class HaruPlan(MoePlan):
 
 
 def dry_run(checkpoint, headers, head=None):
-    """Plan from saved shard headers. Expert and dense payload sizes use the production layout."""
+    """Estimate production-layout sizes from saved shard headers."""
     ck = C.Checkpoint.__new__(C.Checkpoint)
     ck.dir = Path(checkpoint)
     ck.config = json.loads((ck.dir / "config.json").read_text(encoding="utf-8"))
@@ -320,7 +319,7 @@ def dry_run(checkpoint, headers, head=None):
     print(f"experts\t{plan.n_layers} layers x {plan.n_expert} experts x {plan.blob} bytes\t{routed}")
     print(f"experts.layout\t{len(layout)} bytes")
     print(f"gguf (dense tensors including audio projectors and control rows)\t{size} bytes")
-    # Preview tokenizer sections, vocabulary repeated in meta, and outer section alignment (~28 MiB).
+    # 28 MiB covers tokenizer sections, duplicated vocabulary in metadata, and alignment.
     print(f"estimated pack: {(routed + size + (28 << 20)) / 2**30:.3f} GiB "
           f"(includes ~28 MiB tokenizer, metadata and alignment)")
 

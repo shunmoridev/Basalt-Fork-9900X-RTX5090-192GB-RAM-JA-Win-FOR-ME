@@ -331,8 +331,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
-// Resolve each distinct route once per tile. The main card computes every product with the
-// same kernel and combine order regardless of the home of the bytes it reads.
+// Expert placement must preserve the main GPU's product kernel and combine order.
 const unsigned long long* stage_routes(Model& m, MoeScratch& ms, int layer, int pairs, size_t blob, cudaStream_t s) {
     auto checked = [](cudaError_t status) {
         if (status != cudaSuccess) throw std::runtime_error(std::string("expert staging: ") + cudaGetErrorString(status));
@@ -377,8 +376,7 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    // a quantization-aware trained pack's experts take their inputs NVFP4-quantized with each expert's own scale: every
-    // pair gets its own input row, so prompt chunks take the decode products too, in tiles of moe_plan's pairs
+    // Per-expert NVFP4 scales require one row per token-expert pair, even for prompt chunks using the decode kernels.
     const bool qat = L.act_gu != nullptr;
     const int tile = qat ? kernels::kPlanMaxPairs / K : kMoeTile;
     for (int t0 = 0; t0 < T; t0 += tile) {
@@ -435,7 +433,7 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
         } else {
             kernels::moe_plan(ms.idx, n, K, E, blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            if (qat) {   // the pairs' quantized rows in y (free until the down products), each entry reading its pair's row
+            if (qat) {   // y is free for per-pair inputs until down_tile.
                 kernels::moe::fake_quant_pairs(x, ms.idx, n * K, K, H, L.act_gu, ms.y, s);
                 tp.tok = ms.dst;
                 kernels::moe::gate_up_tile(ex, tp, ms.y, n * K, ms.xh, ms.h16, s);

@@ -1,5 +1,4 @@
-"""The backbone side of a Haru conversation: the EngineSlot contract, a deterministic dummy for tests, and the slot
-backed by a basalt-haru process (src/models/qwen35/haru_engine.cpp holds the protocol)."""
+"""Wire protocol: src/models/qwen35/haru_engine.cpp."""
 import struct
 import subprocess
 from collections.abc import Iterable
@@ -21,14 +20,14 @@ class EngineSlot(Protocol):
         ...
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Owned writable float32 [vocab] of the last position, including fully FP32-computed PAD and EOP entries."""
+        """Return owned, writable float32 [vocab] logits with PAD and EOP computed in FP32."""
         ...
 
     def close(self) -> None: ...
 
 
 class DummySlot:
-    """Bounded deterministic state. Audible feedback depends on the input audio row."""
+    """Deterministic feedback depends on the input audio row."""
 
     def __init__(self, config, tokenizer):
         self.config = config
@@ -67,18 +66,16 @@ class EngineError(RuntimeError):
 
 
 class ContextFull(EngineError):
-    """The frame would pass the backbone's context; nothing was sent, and the conversation keeps its position."""
+    """The frame exceeds context. Nothing was sent and the position is unchanged."""
 
 
 class BasaltEngine:
-    """One basalt-haru process: the backbone of one conversation at a time (each new slot starts it again).
+    """One conversation per process at a time. Each new slot resets the position.
 
-    A refused frame (EngineError with `alive` still true) leaves the process serving, at position 0; a lost process
-    (it exited, its pipe broke, or `kill` ran) leaves `alive` false for good."""
+    A frame refused by the process resets its position to zero. Process loss is permanent."""
 
     def __init__(self, binary, pack, max_context=8192, vram_reserve_mib=None, on_spawn=None):
-        """`on_spawn(engine)` runs once the process exists, before its greeting: a caller that may have to stop a
-        load that hangs keeps the engine from there (kill works on it then)."""
+        """on_spawn(engine) runs before the greeting so callers can kill a stalled load."""
         command = [str(binary), "--model", str(pack), "--max-context", str(max_context)]
         if vram_reserve_mib is not None:
             command += ["--vram-reserve-mib", str(vram_reserve_mib)]
@@ -118,7 +115,7 @@ class BasaltEngine:
     def _write(self, data):
         view = memoryview(data)
         try:
-            while view:   # an unbuffered pipe may take part of a large frame
+            while view:   # Unbuffered writes can be partial.
                 written = self.proc.stdin.write(view)
                 if not written:
                     raise self._lost("the request pipe took no bytes")
@@ -129,7 +126,7 @@ class BasaltEngine:
     def _status(self):
         if self._read(1) != b"\x00":
             (length,) = struct.unpack("<i", self._read(4))
-            self.position = 0   # the engine starts the conversation again after a refused frame
+            self.position = 0
             raise EngineError(self._read(length).decode("utf-8", "replace"))
 
     def reset(self):
@@ -140,8 +137,8 @@ class BasaltEngine:
         self.position = 0
 
     def frame(self, tokens, extra=None, want_logits=True):
-        """Append the rows `tokens` (with `extra` [n][hidden] float32 added to their embeddings) and return the last
-        row's hidden [hidden], its exact (PAD, EOP) logits and, with want_logits, its logits [vocab]."""
+        """Append tokens with optional additive float32 embeddings [n, hidden]. Return the last hidden [hidden],
+        exact (PAD, EOP) logits, and logits [vocab] if requested."""
         if not self.alive:
             raise self._lost("the process is gone")
         tokens = np.ascontiguousarray(tokens, "<i4")
@@ -169,7 +166,7 @@ class BasaltEngine:
         return hidden, control, logits
 
     def close(self, timeout=30):
-        """Asks the process to quit and reaps it; kills it when it does not quit within `timeout` seconds."""
+        """Wait up to `timeout` seconds for a graceful exit before killing the process."""
         if self.proc.poll() is None and not self.dead:
             try:
                 self.proc.stdin.write(b"Q")
@@ -180,8 +177,7 @@ class BasaltEngine:
         self.kill()
 
     def kill(self):
-        """Ends the process now. Safe from any thread, also while another thread waits on its reply (that read then
-        fails)."""
+        """Safe from any thread. A pending reply read will fail."""
         self.dead = True
         if self.proc.poll() is None:
             self.proc.kill()
@@ -192,7 +188,6 @@ class BasaltEngine:
 
 
 class BasaltSlot:
-    """An EngineSlot on a BasaltEngine; the slot's conversation starts at position 0."""
 
     def __init__(self, engine: BasaltEngine):
         self.engine = engine
@@ -201,7 +196,6 @@ class BasaltSlot:
 
     @property
     def remaining(self):
-        """Positions the backbone has left for this conversation."""
         return self.engine.max_context - self.engine.position
 
     def _run(self, tokens, extra):

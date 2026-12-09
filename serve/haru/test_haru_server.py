@@ -1,6 +1,5 @@
-"""serve/haru: the official client protocol end to end with a dummy backbone and fake audio (CPU), and real frames
-through basalt-haru and the audio side. HARU_RELEASE_DIR: the release's config.json and tokenizer.json (skipped without);
-the real frames also need HARU_PACK, HARU_AUDIO_WEIGHTS and basalt-haru (HARU_ENGINE_BIN or bin/)."""
+"""Set HARU_RELEASE_DIR to the directory containing config.json and tokenizer.json to enable protocol tests.
+Real frames also require HARU_PACK, HARU_AUDIO_WEIGHTS and basalt-haru (HARU_ENGINE_BIN or bin/)."""
 import asyncio
 import io
 import os
