@@ -60,7 +60,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
     Host::mark(Host::kApplyPending);
-    if (batch_adapt) {
+    // every expert in VRAM (the zero-doorbell windows) with no round in flight: nothing to swap
+    if (batch_adapt && (xq_stage != 0 || ba_job || !ver.zero_doorbell())) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
