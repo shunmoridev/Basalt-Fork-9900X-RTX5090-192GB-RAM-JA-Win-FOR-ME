@@ -3,3 +3,5 @@ tests/data/native_experts/** -text
 # the run files are checked byte for byte (tools/check_benchmarks.py), so they stay LF on every checkout
 docs/community/preset.json text eol=lf
 docs/community/runs/**/*.json text eol=lf
+# sh runs the hooks, so a CRLF checkout would break them
+.githooks/* text eol=lf
