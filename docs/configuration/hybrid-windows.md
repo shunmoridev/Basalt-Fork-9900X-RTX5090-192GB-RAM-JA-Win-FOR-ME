@@ -6,7 +6,10 @@ Run `run-qwen4-basalt.bat` from the checkout. The launcher reads
 Press Ctrl+C in the server console to stop the engine.
 
 The launcher uses `build\tuned\bin\basalt.exe`, the image sidecar beside
-it, and `python`. If CMake places the
+it, and `python` from `PATH`. The config loads the pack from the checkout's
+`models` directory. To use another interpreter or config, set `PYTHON` or
+`CONFIG` in `run-qwen4-basalt.local.bat` beside the launcher (gitignored).
+If CMake places the
 executables in the checkout's `bin` directory, copy them into
 `build\tuned\bin` after building. The launcher passes the checkout's
 Qwen4 expert profile to the relocated engine. Install the server dependencies into

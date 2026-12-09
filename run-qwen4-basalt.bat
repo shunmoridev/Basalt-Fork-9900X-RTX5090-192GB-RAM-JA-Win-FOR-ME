@@ -1,15 +1,16 @@
 @echo off
 setlocal
 set "ROOT=%~dp0"
-set "PYTHON=python"
 set "ENGINE=%ROOT%build\tuned\bin\basalt.exe"
 set "CONFIG=%ROOT%basalt-qwen4-nvfp4-hybrid.json"
+set "PYTHON=python"
+if exist "%ROOT%run-qwen4-basalt.local.bat" call "%ROOT%run-qwen4-basalt.local.bat"
 set "PROFILE=%ROOT%data\profiles\qwen4exp-40x256.prof"
 if not exist "%ENGINE%" (
   echo Basalt engine missing at "%ENGINE%"
   exit /b 1
 )
-if not exist "%PYTHON%" (
+"%PYTHON%" --version >nul 2>&1 || (
   echo Python missing at "%PYTHON%"
   exit /b 1
 )

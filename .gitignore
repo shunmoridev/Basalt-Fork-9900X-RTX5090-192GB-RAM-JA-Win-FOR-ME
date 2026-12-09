@@ -24,3 +24,5 @@ __pycache__/
 *.pem
 *.key
 *.jsonl
+*.local.bat
+*.local.json
