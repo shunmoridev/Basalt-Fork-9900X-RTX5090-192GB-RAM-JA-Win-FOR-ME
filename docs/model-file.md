@@ -22,6 +22,10 @@ without the official tuned drafter is slower than the official file.
 
 Each pack's sections, inputs and converter command are on the page for its model.
 
+## Haru speech model
+
+[Haru preview pack and sidecar tensors](model-file/haru.md).
+
 ## DeepSeek pack
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).

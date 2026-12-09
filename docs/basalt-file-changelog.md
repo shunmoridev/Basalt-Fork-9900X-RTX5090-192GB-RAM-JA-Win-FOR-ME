@@ -9,6 +9,8 @@ The current version. The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
+- **Haru preview, no version change:** the qwen35moe pack carries selection biases, audio projectors, latent buffers
+  and exact speech-control head rows in its tensor directory. See [Haru](model-file/haru.md).
 - **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`, `gguf`, `mtp/*`, `hc8`,
   `dspark/gguf`, `vision/*`.
 - **Added `hc8`, now required:** the int8 copies of the hyper-connection matrices the decode reads, so a
