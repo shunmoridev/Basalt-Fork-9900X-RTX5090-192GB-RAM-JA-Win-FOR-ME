@@ -259,9 +259,14 @@ def test_real_prompt_embeddings():
     model_mask = torch.tensor([False, True, True, False, True, False, True, True])
     user_mask = torch.tensor([False, False, True, True, False, True, True, False])
     prompt = SimpleNamespace(model_latents=model, user_latents=user)
-    expected = [audio.audio_embedding(m if hm else None, u if hu else None)
-                for m, u, hm, hu in zip(model, user, model_mask, user_mask) if hm or hu]
-    torch.testing.assert_close(audio.prompt_embeddings(prompt, model_mask, user_mask), torch.stack(expected), rtol=0, atol=0)
+    # The official model projects the whole prompt at once; one row at a time picks other GEMM kernels and differs
+    # by a BF16 ulp.
+    parts = audio.parts
+    with torch.no_grad():
+        streams = [proj(parts.scale_latents(raw).to(audio.dtype)).float() * mask[:, None].to(audio.device)
+                   for raw, mask, proj in ((model, model_mask, parts.model_audio_proj), (user, user_mask, parts.user_audio_proj))]
+    expected = (streams[0] + streams[1])[(model_mask | user_mask).to(audio.device)].cpu()
+    torch.testing.assert_close(audio.prompt_embeddings(prompt, model_mask, user_mask), expected, rtol=0, atol=0)
 
 
 def test_real_frames():
