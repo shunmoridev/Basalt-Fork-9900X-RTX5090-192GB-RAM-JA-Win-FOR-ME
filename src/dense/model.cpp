@@ -777,10 +777,14 @@ uint64_t pool_position_bytes(const Model& m) {
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + kv_pool_spare(m);
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
+
+uint64_t kv_pool_spare(const Model& m) {
+    return (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+}
 
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
