@@ -4,6 +4,8 @@
 // its return value (an empty path, -1, a zero count) rather than the caller testing which OS it is on.
 #pragma once
 
+#include <cstdio>
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -41,6 +43,11 @@ bool gpu_memory_pages();
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
 void set_stdio_binary();
+
+/// For a process whose standard output carries a binary reply protocol: puts the standard streams in binary mode, moves
+/// the standard output's pipe to the returned stream and points the standard output at standard error, so a line any
+/// part of the engine prints cannot land among the replies. nullptr when the OS refused.
+std::FILE* take_stdout_for_replies();
 
 /// Whether standard error is a terminal that takes ANSI line control (a status line rewritten in place); false for a
 /// pipe or a file.

@@ -66,41 +66,91 @@ class EngineError(RuntimeError):
     pass
 
 
-class BasaltEngine:
-    """One basalt-haru process: the backbone of one conversation at a time (each new slot starts it again)."""
+class ContextFull(EngineError):
+    """The frame would pass the backbone's context; nothing was sent, and the conversation keeps its position."""
 
-    def __init__(self, binary, pack, max_context=8192, vram_reserve_mib=None):
+
+class BasaltEngine:
+    """One basalt-haru process: the backbone of one conversation at a time (each new slot starts it again).
+
+    A refused frame (EngineError with `alive` still true) leaves the process serving, at position 0; a lost process
+    (it exited, its pipe broke, or `kill` ran) leaves `alive` false for good."""
+
+    def __init__(self, binary, pack, max_context=8192, vram_reserve_mib=None, on_spawn=None):
+        """`on_spawn(engine)` runs once the process exists, before its greeting: a caller that may have to stop a
+        load that hangs keeps the engine from there (kill works on it then)."""
         command = [str(binary), "--model", str(pack), "--max-context", str(max_context)]
         if vram_reserve_mib is not None:
             command += ["--vram-reserve-mib", str(vram_reserve_mib)]
+        self.dead = False
+        self.position = 0
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-        if self._read(4) != b"HARU":
-            raise EngineError("basalt-haru: unexpected greeting")
-        self.hidden_size, self.vocab, self.pad, self.eop = struct.unpack("<4i", self._read(16))
+        try:
+            if on_spawn is not None:
+                on_spawn(self)
+            if self._read(4) != b"HARU":
+                raise EngineError("basalt-haru: unexpected greeting")
+            self.hidden_size, self.vocab, self.pad, self.eop, self.max_context = struct.unpack("<5i", self._read(20))
+        except BaseException:
+            self.kill()
+            raise
+
+    @property
+    def alive(self):
+        return not self.dead and self.proc.poll() is None
+
+    def _lost(self, why):
+        self.dead = True
+        return EngineError(f"basalt-haru: {why} (exit code {self.proc.poll()})")
 
     def _read(self, n):
         out = bytearray()
         while len(out) < n:
-            part = self.proc.stdout.read(n - len(out))
+            try:
+                part = self.proc.stdout.read(n - len(out))
+            except (OSError, ValueError) as e:
+                raise self._lost(f"reading its reply failed: {e}") from e
             if not part:
-                raise EngineError(f"basalt-haru exited (code {self.proc.poll()})")
+                raise self._lost("the process exited")
             out += part
         return bytes(out)
+
+    def _write(self, data):
+        view = memoryview(data)
+        try:
+            while view:   # an unbuffered pipe may take part of a large frame
+                written = self.proc.stdin.write(view)
+                if not written:
+                    raise self._lost("the request pipe took no bytes")
+                view = view[written:]
+        except (OSError, ValueError) as e:
+            raise self._lost(f"writing the request failed: {e}") from e
 
     def _status(self):
         if self._read(1) != b"\x00":
             (length,) = struct.unpack("<i", self._read(4))
+            self.position = 0   # the engine starts the conversation again after a refused frame
             raise EngineError(self._read(length).decode("utf-8", "replace"))
 
     def reset(self):
-        self.proc.stdin.write(b"R")
+        if not self.alive:
+            raise self._lost("the process is gone")
+        self._write(b"R")
         self._status()
+        self.position = 0
 
     def frame(self, tokens, extra=None, want_logits=True):
         """Append the rows `tokens` (with `extra` [n][hidden] float32 added to their embeddings) and return the last
         row's hidden [hidden], its exact (PAD, EOP) logits and, with want_logits, its logits [vocab]."""
+        if not self.alive:
+            raise self._lost("the process is gone")
         tokens = np.ascontiguousarray(tokens, "<i4")
         n = len(tokens)
+        if n == 0:
+            raise ValueError("a frame needs at least one row")
+        if self.position + n > self.max_context:
+            raise ContextFull(f"the conversation would pass the backbone's context ({self.position} + {n} of "
+                              f"{self.max_context} positions)")
         parts = [b"F", struct.pack("<i", n), tokens.tobytes()]
         if extra is None:
             parts.append(b"\x00")
@@ -110,21 +160,35 @@ class BasaltEngine:
                 raise ValueError(f"expected extra rows [{n}, {self.hidden_size}]")
             parts += [b"\x01", extra.tobytes()]
         parts.append(b"\x01" if want_logits else b"\x00")
-        self.proc.stdin.write(b"".join(parts))
+        self._write(b"".join(parts))
         self._status()
+        self.position += n
         hidden = np.frombuffer(self._read(4 * self.hidden_size), "<f4").copy()
         control = np.frombuffer(self._read(8), "<f4").copy()
         logits = np.frombuffer(self._read(4 * self.vocab), "<f4").copy() if want_logits else None
         return hidden, control, logits
 
-    def close(self):
-        if self.proc.poll() is None:
+    def close(self, timeout=30):
+        """Asks the process to quit and reaps it; kills it when it does not quit within `timeout` seconds."""
+        if self.proc.poll() is None and not self.dead:
             try:
                 self.proc.stdin.write(b"Q")
                 self.proc.stdin.close()
-                self.proc.wait(timeout=30)
-            except (OSError, subprocess.TimeoutExpired):
-                self.proc.kill()
+                self.proc.wait(timeout=timeout)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        self.kill()
+
+    def kill(self):
+        """Ends the process now. Safe from any thread, also while another thread waits on its reply (that read then
+        fails)."""
+        self.dead = True
+        if self.proc.poll() is None:
+            self.proc.kill()
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class BasaltSlot:
@@ -134,6 +198,11 @@ class BasaltSlot:
         self.engine = engine
         self.last_logits = None
         engine.reset()
+
+    @property
+    def remaining(self):
+        """Positions the backbone has left for this conversation."""
+        return self.engine.max_context - self.engine.position
 
     def _run(self, tokens, extra):
         hidden, _, self.last_logits = self.engine.frame(tokens, extra)

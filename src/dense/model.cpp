@@ -354,6 +354,15 @@ uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int 
     return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
+namespace {
+size_t moe_scratch_size(const Geometry& g, size_t R, bool grouped, bool tiered);
+}
+
+uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered) {
+    if (g.moe_experts <= 0) return 0;
+    return moe_scratch_size(g, (size_t) kMoeTile, true, tiered) + moe_scratch_size(g, (size_t) window_rows(sessions), false, tiered);
+}
+
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
     return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
 }
@@ -722,9 +731,9 @@ bool Model::ensure_chunk(std::string& err) {
 }
 
 namespace {
-// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
-bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
-    const Geometry& g = m.g;
+// The device bytes of a routed-expert layer's scratch for R rows at a time (moe_scratch's arena); `grouped`: with the
+// grouped FP4 products' buffers, `tiered`: with the staging room of an expert tier.
+size_t moe_scratch_size(const Geometry& g, size_t R, bool grouped, bool tiered) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
@@ -732,8 +741,21 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
+    const size_t stage_bytes = tiered ? std::min(P, E) * kernels::moe::blob_bytes((int) H, (int) F) : 0;
+    return stage_bytes + (stage_bytes ? E * 8 + 512 : 0) + floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile +
+           22 * 256;
+}
+
+// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
+    const Geometry& g = m.g;
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t stage_bytes = m.o.expert_tier ? std::min(P, E) * kernels::moe::blob_bytes((int) H, (int) F) : 0;
-    if (!arena.reserve(stage_bytes + (stage_bytes ? E * 8 + 512 : 0) + floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
+    if (!arena.reserve(moe_scratch_size(g, R, grouped, m.o.expert_tier != nullptr)))
         return false;
     if (stage_bytes) {
         ms.staged = arena.take<uint8_t>(stage_bytes);

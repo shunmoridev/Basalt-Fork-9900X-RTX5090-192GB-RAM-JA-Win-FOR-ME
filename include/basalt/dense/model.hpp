@@ -234,6 +234,9 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
+/// Device bytes the routed experts' scratch takes (a prompt chunk's and the decode window's, for `sessions` sessions);
+/// `tiered`: with an expert tier's staging room. 0 for a model without routed experts.
+uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)

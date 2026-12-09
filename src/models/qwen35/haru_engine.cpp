@@ -1,41 +1,34 @@
 // basalt-haru: one Haru conversation's backbone behind a binary pipe, for serve/haru (the Python side owns the codec, the
 // audio head, the prompt and the sampling). It loads a qwen35moe pack with Haru's tensors and answers frames in order:
 //
-//   start   -> "HARU", int32 hidden, int32 vocab, int32 pad id, int32 eop id
+//   start   -> "HARU", int32 hidden, int32 vocab, int32 pad id, int32 eop id, int32 max context
 //   'F'     <- int32 n, int32 tokens[n], uint8 has_extra, [f32 extra[n][hidden]], uint8 want_logits
 //           -> uint8 0, f32 hidden[hidden], f32 control[2] (PAD, EOP from the original head rows in FP32),
 //              [f32 logits[vocab] with the PAD and EOP entries replaced by control]
 //   'R'     <- (the next frame starts the conversation again at position 0) -> uint8 0
 //   'Q'     <- quit
-//   a refused request -> uint8 1, int32 length, the message; the conversation is then reset.
+//   a refused frame (past the context, a token outside the vocabulary, an engine error) -> uint8 1, int32 length, the
+//   message; its rows were read whole, and the conversation starts again at position 0.
 //
 // The rows of a frame are appended at the conversation's position; their outputs are the last row's. All values are
-// little-endian. Everything the engine logs goes to stderr: stdout carries only the replies.
+// little-endian. Only the replies reach the standard output: anything else printed there goes to stderr.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/qwen35/adapter.hpp"
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#define dup _dup
-#define dup2 _dup2
-#define fileno _fileno
-#else
-#include <unistd.h>
-#endif
 
 using namespace basalt;
 
 namespace {
-FILE* g_out = nullptr;
+std::FILE* g_out = nullptr;   ///< the replies' stream; stdout itself goes to stderr
+constexpr int32_t kMaxRows = 1 << 20;   ///< the rows one frame may carry (a sanity bound on the length field)
 
 bool read_all(void* p, size_t n) { return n == 0 || std::fread(p, 1, n, stdin) == n; }
 void write_all(const void* p, size_t n) {
@@ -53,7 +46,7 @@ void refuse(const std::string& why) {
 }
 
 int usage() {
-    std::fprintf(stderr, "basalt-haru --model PACK.basalt [--max-context N] [--vram-reserve-mib N]\n");
+    log::error("basalt-haru", "usage: basalt-haru --model PACK.basalt [--max-context N] [--vram-reserve-mib N]");
     return 2;
 }
 }  // namespace
@@ -70,35 +63,27 @@ int main(int argc, char** argv) {
         else return usage();
     }
     if (pack.empty() || max_context < 16) return usage();
-    // the replies keep their own handle; anything else printed on stdout goes to stderr
-#ifdef _WIN32
-    _setmode(_fileno(stdin), _O_BINARY);
-#endif
-    const int reply_fd = dup(fileno(stdout));
-#ifdef _WIN32
-    _setmode(reply_fd, _O_BINARY);   // a duplicate keeps stdout's text mode, which would turn each 0x0A into 0x0D 0x0A
-#endif
-    std::fflush(stdout);
-    dup2(fileno(stderr), fileno(stdout));
-    g_out = fdopen(reply_fd, "wb");
-    if (!g_out) return 4;
+    g_out = platform::take_stdout_for_replies();
+    if (!g_out) {
+        log::error("basalt-haru", "cannot keep the standard output for the replies");
+        return 4;
+    }
 
     core::ModelFile file;
     std::string err;
     if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {
-        std::fprintf(stderr, "basalt-haru: %s\n", err.c_str());
+        log::error("basalt-haru", "%s", err.c_str());
         return 1;
     }
-    int32_t ids_found[2] = {-1, -1};
+    int32_t ids[2] = {-1, -1};
     {
         const GgufFile gg(pack);   // the speech control ids the converter wrote
         const char* keys[2] = {"haru.pad_token_id", "haru.eop_token_id"};
         for (int k = 0; k < 2; ++k)
-            if (const auto* v = gg.get(keys[k]); v && v->type == MetaType::U64) ids_found[k] = (int32_t) v->u;
+            if (const auto* v = gg.get(keys[k]); v && v->type == MetaType::U64) ids[k] = (int32_t) v->u;
     }
-    const int32_t ids[2] = {ids_found[0], ids_found[1]};
     if (ids[0] < 0 || ids[1] < 0) {
-        std::fprintf(stderr, "basalt-haru: %s is not a Haru pack (no haru.pad_token_id / haru.eop_token_id)\n", pack.c_str());
+        log::error("basalt-haru", "%s is not a Haru pack (no haru.pad_token_id / haru.eop_token_id)", pack.c_str());
         return 1;
     }
     model::LoadRequest req;
@@ -114,13 +99,13 @@ int main(int argc, char** argv) {
     const auto adapter = models::qwen35::make_moe_adapter();
     model::Started start;
     if (model::Result r = adapter->start(req, start); !r.ok()) {
-        std::fprintf(stderr, "basalt-haru: %s\n", r.message.c_str());
+        log::error("basalt-haru", "%s", r.message.c_str());
         return 1;
     }
     auto& slot = *start.sessions.at(0);
     const int32_t H = (int32_t) start.model->desc().n_embd, V = (int32_t) start.model->desc().n_vocab;
     write_all("HARU", 4);
-    const int32_t hello[4] = {H, V, ids[0], ids[1]};
+    const int32_t hello[5] = {H, V, ids[0], ids[1], max_context};
     write_all(hello, sizeof hello);
     std::fflush(g_out);
 
@@ -138,16 +123,25 @@ int main(int argc, char** argv) {
             continue;
         }
         if (op != 'F') {
-            std::fprintf(stderr, "basalt-haru: unknown request %d\n", (int) op);
+            log::error("basalt-haru", "unknown request %d", (int) op);
             return 5;
         }
         int32_t n = 0;
         uint8_t has_extra = 0, want_logits = 0;
-        if (!get(n) || n <= 0 || n > max_context) return 5;
+        if (!get(n) || n <= 0 || n > kMaxRows) {
+            log::error("basalt-haru", "a frame of %d rows", (int) n);
+            return 5;
+        }
         tokens.resize((size_t) n);
         if (!read_all(tokens.data(), (size_t) n * 4) || !get(has_extra)) return 5;
         extra.resize(has_extra ? (size_t) n * H : 0);
         if (!read_all(extra.data(), extra.size() * 4) || !get(want_logits)) return 5;
+        if (pos + n > max_context) {   // the whole frame is read: refuse it and stay in step with the caller
+            const std::string why = "the frame passes the context: " + std::to_string(pos + n) + " of " + std::to_string(max_context) + " positions";
+            pos = 0;
+            refuse(why);
+            continue;
+        }
         const model::Result r = slot.embedding_step(pos, tokens, extra, hidden, want_logits ? std::span<float>(logits) : std::span<float>(),
                                                     std::span<const int32_t>(ids, 2), std::span<float>(control, 2));
         if (!r.ok()) {

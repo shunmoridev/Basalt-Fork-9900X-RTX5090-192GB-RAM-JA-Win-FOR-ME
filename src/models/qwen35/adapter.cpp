@@ -425,6 +425,7 @@ private:
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
+                                (moe_ && !tier_ ? dense::moe_scratch_bytes(g, o.sessions, false) : 0) +
                                 (moe_ || req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -647,8 +648,9 @@ private:
             return false;
         }
         if (act_gu) {
-            if (H != 3072) {   // the QAT path hands gate/up FP32 pair rows, which the 3072-wide tile kernel reads directly
-                err = p + "exp_act_gu.scale: expert input scales need the 3072-wide experts";
+            // the QAT path hands gate/up FP32 pair rows to the tile kernels, which are built for one expert shape here
+            if (H != 3072 || g.moe_ff != 1024) {
+                err = p + "exp_act_gu.scale: expert input scales need experts of 3072 x 1024";
                 return false;
             }
             for (auto [t, out] : {std::pair{act_gu, &L.act_gu}, std::pair{act_down, &L.act_down}}) {
@@ -689,7 +691,10 @@ private:
         core::gpu_mem_info(&free_b, &total_b);
         const uint64_t state = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, 0);
         const uint64_t workspace = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
-        const uint64_t budget = state * (o.kv_pool ? 1 : o.sessions) + workspace + ((uint64_t) vram_reserve(req).mib << 20);
+        // what the admission check (plan_load) asks of the card beside contiguous experts: the sessions, the shared and
+        // the routed experts' scratch, the reserve and its margin; past it the experts go to the tier
+        const uint64_t budget = state * (o.kv_pool ? 1 : o.sessions) + workspace + dense::moe_scratch_bytes(g, o.sessions, false) +
+                                ((uint64_t) vram_reserve(req).mib << 20) + (512ull << 20);
         if (main_bytes + mtp_bytes + budget > free_b || req.gpus.cards.size() > 1 ||
             req.diag_tier_vram >= 0 || req.expert_cache > 0 || req.diag_tier_ram >= 0) {
             core::ExpertTierSpec spec;

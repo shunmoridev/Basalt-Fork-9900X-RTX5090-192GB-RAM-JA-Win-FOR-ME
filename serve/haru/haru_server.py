@@ -113,7 +113,9 @@ class Conversation:
                                                   self.index, t[37], t[71], t[-1])
             self.times.clear()
         self.index += 1
-        frame.done = self.index >= settings.max_frames
+        # each later frame takes one backbone position: stop while the context still holds the last one
+        remaining = getattr(self.slot, "remaining", None)
+        frame.done = self.index >= settings.max_frames or (remaining is not None and remaining < 1)
         return frame
 
     async def close(self):
@@ -134,6 +136,7 @@ class Backend:
         self.device, self.max_context, self.vram_reserve_mib = device, max_context, vram_reserve_mib
         self.slot_factory = slot_factory
         self.engine = None
+        self.spawned = None   # the engine from its process start, also while it loads (shutdown kills it from there)
         self.tokenizer = None
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haru")
 
@@ -142,23 +145,34 @@ class Backend:
 
     def _load(self):
         self.config = HaruConfig.from_file(self.release_dir / "config.json")
-        if self.pack is not None:   # the backbone first: it sizes its VRAM tier around what the audio side leaves
-            self.engine = BasaltEngine(self.engine_bin, self.pack, self.max_context, self.vram_reserve_mib)
-            if (self.engine.hidden_size, self.engine.vocab) != (self.config.hidden_size, self.config.lm["vocab_size"]) or                     (self.engine.pad, self.engine.eop) != (self.config.pad_token_id, self.config.eop_token_id):
-                raise RuntimeError("the pack does not match the release's config.json")
-            self.slot_factory = lambda config, tokenizer: BasaltSlot(self.engine)
+        engine = None
+        try:
+            if self.pack is not None:   # the backbone first: it sizes its VRAM tier around what the audio side leaves
+                engine = BasaltEngine(self.engine_bin, self.pack, self.max_context, self.vram_reserve_mib,
+                                      on_spawn=lambda e: setattr(self, "spawned", e))
+                if (engine.hidden_size, engine.vocab) != (self.config.hidden_size, self.config.lm["vocab_size"]) or                         (engine.pad, engine.eop) != (self.config.pad_token_id, self.config.eop_token_id):
+                    raise RuntimeError("the pack does not match the release's config.json")
+            if not self.fake_audio:
+                import haru_audio
+                self.real_audio = haru_audio.load(self.audio_weights, self.release_dir / "config.json", device=self.device)
+            tokenizer = Tokenizer.from_file(str(self.release_dir / "tokenizer.json"))
+        except BaseException:
+            if engine is not None or self.spawned is not None:   # a failed load gives the card and the pinned RAM back
+                (engine or self.spawned).close(timeout=5)
+            raise
+        if engine is not None:
+            self.engine = engine
+            self.slot_factory = lambda config, tokenizer: BasaltSlot(engine)
         elif self.slot_factory is None:
             self.slot_factory = DummySlot
-        if not self.fake_audio:
-            import haru_audio
-            self.real_audio = haru_audio.load(self.audio_weights, self.release_dir / "config.json", device=self.device)
-        self.tokenizer = Tokenizer.from_file(str(self.release_dir / "tokenizer.json"))
+        self.tokenizer = tokenizer
 
     async def load(self):
         await self.run(self._load)
 
     def ready(self):
-        return self.tokenizer is not None
+        """Loaded, and the backbone process (when there is one) still serving: a lost one does not come back."""
+        return self.tokenizer is not None and (self.engine is None or self.engine.alive)
 
     def _open(self, settings):
         audio = FakeAudio(self.config) if self.fake_audio else self.real_audio.new_session(settings.seed)
@@ -168,16 +182,21 @@ class Backend:
         return await self.run(self._open, settings)
 
     def shutdown(self):
-        self.worker.shutdown(wait=True)
-        if self.engine is not None:
-            self.engine.close()
+        """Ends the backbone process first, so a worker blocked on its reply (a frame or the load) returns, then joins
+        the worker."""
+        engine = self.engine or self.spawned
+        if engine is not None:
+            engine.kill()
+        self.worker.shutdown(wait=True, cancel_futures=True)
 
 
 def application(backend, **options):
+    if backend.pack is not None and options.get("max_sessions", 1) != 1:
+        raise ValueError("a basalt-haru backbone holds one conversation: max_sessions must be 1")
     app = DemoServer(backend, ServerOptions(webrtc="off", **options)).build_app()
 
     async def stop_worker(_app):
-        backend.shutdown()
+        await asyncio.get_running_loop().run_in_executor(None, backend.shutdown)
 
     app.on_cleanup.append(stop_worker)
     return app

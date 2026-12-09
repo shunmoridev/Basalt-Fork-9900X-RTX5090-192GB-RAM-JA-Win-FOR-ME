@@ -25,7 +25,12 @@ python serve/haru/haru_server.py --pack Haru-122B-A10B-Preview-NVFP4.basalt \
 
 `--audio-weights` is a safetensors file with the release's `codec.*`, `head.*`, `model_audio_proj.*`, `user_audio_proj.*`,
 `latent_scale` and `latent_bias` tensors; `--release-dir` holds its `config.json` and `tokenizer.json`. The backbone leaves
-`--vram-reserve-mib` (default 3072) of VRAM to the audio side, which takes about 2.4 GiB.
+`--vram-reserve-mib` (default 6144) of VRAM to the audio side, which takes about 2.4 GiB once it has encoded the voice
+reference, and to the rest of the desktop on the same card; with less, a full card pages and the frames take seconds.
+
+The server holds one conversation at a time (the backbone has one slot). A conversation ends when the backbone's context
+(`--max-context`, default 8192 positions, 7.5 a second after the prompt) is full. When `basalt-haru` exits, the server stops
+reporting ready, and a restart loads the model again.
 
 ## Measured (RTX 5090, Ryzen 9 9900X, 192 GB RAM)
 
