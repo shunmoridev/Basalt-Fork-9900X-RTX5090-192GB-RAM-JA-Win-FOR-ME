@@ -1422,7 +1422,7 @@ def from_checkpoint(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool, contextlib.ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool, ExitStack() as stack:
             import tokenizer
             tokenizer.extract_metadata(kv, Path(tmp))
             print("writing sections:", flush=True)
