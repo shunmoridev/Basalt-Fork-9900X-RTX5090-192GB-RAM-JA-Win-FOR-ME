@@ -52,6 +52,7 @@ class Conversation:
         else:
             self.generator = audio.generator  # official sampling order shares audio and text RNG
         self.index = 0
+        self.times = []
         self.closed = False
 
     async def start(self):
@@ -76,7 +77,10 @@ class Conversation:
                     extra = self.audio.audio_embedding(model if has_model else None, user if has_user else None)
                 yield int(token), extra
 
-        return self._emit(self.slot.prefill(rows()), started)
+        hidden = self.slot.prefill(rows())
+        if torch.cuda.is_available():   # the voice reference's encode leaves large cached blocks; the backbone shares the card
+            torch.cuda.empty_cache()
+        return self._emit(hidden, started)
 
     async def step(self, user_audio):
         return await self.backend.run(self._step, user_audio)
@@ -102,6 +106,12 @@ class Conversation:
         self.latent = self.audio.head_sample(hidden, settings.guidance_scale)
         pcm = self.audio.decode(self.latent).numpy()
         frame = Frame(pcm, self.token, text, self.index, perf_counter() - started)
+        self.times.append(frame.seconds * 1000)
+        if len(self.times) == 75:   # every 10 s of conversation: the frames' own time against the 133 ms they have
+            t = sorted(self.times)
+            logging.getLogger("haru.basalt").info("frames %d-%d: step ms median %.1f p95 %.1f max %.1f", self.index - 74,
+                                                  self.index, t[37], t[71], t[-1])
+            self.times.clear()
         self.index += 1
         frame.done = self.index >= settings.max_frames
         return frame
@@ -182,7 +192,7 @@ if __name__ == "__main__":
     parser.add_argument("--engine-bin", default=str(here.parent.parent / "bin" / ("basalt-haru.exe" if os.name == "nt" else "basalt-haru")))
     parser.add_argument("--device", default="cuda", help="the audio side's device (cuda or cpu)")
     parser.add_argument("--max-context", type=int, default=8192, help="positions of one conversation (7.5 a second)")
-    parser.add_argument("--vram-reserve-mib", type=int, default=3072, help="VRAM the backbone leaves for the audio side")
+    parser.add_argument("--vram-reserve-mib", type=int, default=6144, help="VRAM the backbone leaves for the audio side")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8998)
     parser.add_argument("--seed", type=int)
