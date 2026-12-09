@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -189,6 +190,12 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Append token rows with optional additive FP32 embeddings. Outputs describe the last row.
+    /// selected_logits uses original head weights for the requested ids. All spans are host memory.
+    virtual Result embedding_step(int64_t, std::span<const int32_t>, std::span<const float>,
+                                  std::span<float>, std::span<float>, std::span<const int32_t>, std::span<float>) {
+        return {Status::NotImplemented, "external embedding steps unavailable"};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

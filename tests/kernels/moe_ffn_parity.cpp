@@ -26,7 +26,7 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+constexpr int E = 256, K = 8;
 std::mt19937 rng(11);
 int fails = 0;
 
@@ -107,7 +107,10 @@ float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool haru = argc == 2 && std::strcmp(argv[1], "--haru") == 0;
+    if (argc > 1 && !haru) return 2;
+    const int H = haru ? 3072 : 2048, F = haru ? 1024 : 512;
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
     std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
@@ -205,6 +208,34 @@ int main() {
     std::printf("  top_k experts: %d of %d differ from the CPU's\n", wrong_idx, T * K);
     fails += wrong_idx != 0;
     report("top_k weights", "double softmax", k_stat, 1e-5, 1.0);
+
+    // Bias changes selection; probabilities still use the original scores. Compare a row alone and in a batch.
+    std::vector<float> bias(E);
+    for (int e = 0; e < E; ++e) bias[e] = e % 5 == 0 ? 50.0f : -10.0f;
+    float* dbias = up(bias);
+    moe::top_k(dlog, RR, T, E, K, dtk, dtw, nullptr, dbias);
+    const auto biased_ids = down_(dtk, T * K);
+    const auto biased_weights = down_(dtw, T * K);
+    Stat biased_stat;
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> ord(E);
+        std::iota(ord.begin(), ord.end(), 0);
+        const float* row = logits.data() + t * RR;
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return row[a] + bias[a] > row[b] + bias[b]; });
+        double mx = row[ord[0]], sum = 0;
+        for (int k = 1; k < K; ++k) mx = std::max(mx, (double) row[ord[k]]);
+        for (int k = 0; k < K; ++k) sum += std::exp(row[ord[k]] - mx);
+        for (int k = 0; k < K; ++k) {
+            fails += ord[k] != biased_ids[t*K+k];
+            biased_stat.add(biased_weights[t*K+k], std::exp(row[ord[k]] - mx) / sum);
+        }
+    }
+    report("biased top-k weights", "selected double softmax", biased_stat, 1e-5, 1.0);
+    moe::top_k(dlog + 5 * RR, RR, 1, E, K, dtk, dtw, nullptr, dbias);
+    fails += std::memcmp(down_(dtk, K).data(), biased_ids.data() + 5*K, K*sizeof(int32_t)) != 0;
+    fails += std::memcmp(down_(dtw, K).data(), biased_weights.data() + 5*K, K*sizeof(float)) != 0;
+    CK(cudaFree(dbias));
+    moe::top_k(dlog, RR, T, E, K, dtk, dtw, nullptr);
 
     // ---- combine
     std::printf("combine (BF16 residual + routed + sigmoid(gate) shared):\n");

@@ -4,6 +4,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -14,6 +15,7 @@
 #include "basalt/vision/preprocess.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -772,7 +774,7 @@ protected:
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
-    bool batch_captured() const override { return !m_.split; }
+    bool batch_captured() const override { return !m_.split && !m_.o.expert_tier; }
     bool batch_key_per_seg() const override { return false; }
     bool batch_key_sessions() const override { return false; }
 
@@ -849,13 +851,16 @@ protected:
         return true;
     }
 
-    bool batch_forward(const model::BatchView& v, std::string& err) override {
+    bool batch_forward(const model::BatchView& v, std::string& err) override try {
         std::vector<BatchSeg> segs;
         std::vector<int32_t> pos3;
         batch_pack(v, segs, pos3);
         if (m_.split) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err);
         batch_body(m_, segs.data(), v.n);
         return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
     }
 
     void batch_take(const model::BatchView& v, int i) override {
@@ -1034,6 +1039,70 @@ public:
         std::string err;
         if (!m_.vision_attach((w / 16) * (h / 16) / 4, err)) return fail(err);
         if (!m_.encoder->encode(patches, vision::Size{w, h}, rows)) return fail("the vision encoder failed: " + m_.encoder->last_error());
+        return {};
+    }
+
+    Result embedding_step(int64_t pos, std::span<const int32_t> tokens, std::span<const float> extra,
+                          std::span<float> hidden, std::span<float> logits, std::span<const int32_t> ids,
+                          std::span<float> selected) override {
+        const size_t H = g_.n_embd;
+        if (m_.split || m_.prompt_split || drafter_ || !m_.w.host_embd)
+            return fail("embedding steps require one backbone with drafting disabled");
+        if (pos < 0 || pos >= m_.o.max_context || tokens.empty() || tokens.size() > (size_t) (m_.o.max_context - pos) ||
+            hidden.size() != H || (!extra.empty() && extra.size() != tokens.size() * H) ||
+            (!logits.empty() && logits.size() != (size_t) g_.n_vocab) || ids.size() != selected.size())
+            return fail("invalid embedding step dimensions or position");
+        for (int token : tokens) if (token < 0 || token >= g_.n_vocab) return fail("embedding token outside vocabulary");
+        for (int id : ids) if (!m_.w.exact_head.contains(id)) return fail("pack has no exact head row for token " + std::to_string(id));
+
+        const core::OnDevice on(m_.dev);
+        if (Result r = kv_back(pos + tokens.size()); !r.ok()) return r;
+        if (Result r = settle(pos); !r.ok()) return r;
+        const auto bf32 = [](uint16_t x) { return std::bit_cast<float>((uint32_t) x << 16); };
+        auto rows = [&](size_t first, size_t count, std::vector<float>& out) {
+            out.resize(count * H);
+            for (size_t t = 0; t < count; ++t) {
+                const auto* emb = m_.w.host_embd + (size_t) tokens[first + t] * H;
+                for (size_t j = 0; j < H; ++j) out[t * H + j] = bf32(emb[j]) + extra[(first + t) * H + j];
+            }
+        };
+        std::vector<float> input;
+        const size_t last = tokens.size() - 1;
+        if (last) {
+            if (extra.empty()) {
+                model::PrefillRequest r;
+                r.tokens = tokens.data(); r.n_tokens = (int) last; r.pos = pos;
+                if (Result b = prefill_chunk(r); !b.ok()) return b;
+            } else {
+                std::string err;
+                if (!m_.ensure_chunk(err)) return fail(err);
+                for (size_t at = 0; at < last;) {
+                    const size_t n = std::min(last - at, (size_t) m_.chunk);
+                    rows(at, n, input);
+                    if (Result b = prefill_embeddings(input.data(), (int) n, pos + at, {}); !b.ok()) return b;
+                    at += n;
+                }
+            }
+        }
+        if (!extra.empty()) rows(last, 1, input);
+        pos += last;
+        const int32_t p = (int32_t) (pos + st_.rope_delta), pos3[] = {p, p, p};
+        std::string err;
+        if (!forward_window(m_, st_, tokens.data() + last, 1, pos, pos3, err, nullptr,
+                            extra.empty() ? nullptr : input.data(), hidden.data())) return fail(err);
+        pend_pos_ = pos;
+        pend_T_ = 1;
+        if (!logits.empty() && cudaMemcpyAsync(logits.data(), st_.logits, logits.size_bytes(), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess)
+            return fail("embedding step logits copy failed");
+        if (Result r = settle(pos + 1); !r.ok()) return r;
+        if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail("embedding step stream failed");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto& row = m_.w.exact_head.at(ids[i]);
+            float sum = 0.0f;
+            for (size_t j = 0; j < H; ++j) sum = std::fma(hidden[j], bf32(row[j]), sum);
+            selected[i] = sum;
+            if (!logits.empty()) logits[ids[i]] = sum;
+        }
         return {};
     }
 
@@ -1372,13 +1441,14 @@ public:
 
     std::string info_words() const override {
         const std::string kv = m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
-        // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
-        // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
-        // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
+        const auto* tier = m_.o.expert_tier;
+        uint64_t gpu_weights = m_.o.gpu_weight_bytes;
+        if (tier) for (const auto& card : tier->slots_by_card()) gpu_weights += card.bytes;
         const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
-        return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
+        return kv + " gpu_weight_bytes=" + std::to_string(gpu_weights) + " host_weight_bytes=" + std::to_string(tier ? tier->ram_bytes() : 0) +
+               " host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
                " host_vision_bytes=" + std::to_string(host_vision) +
-               " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
+               " " + program::spill_words(tier ? tier->spill() : program::ExpertSpill{}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
     }
     int64_t disk_min_tokens() const override { return 4096; }
 

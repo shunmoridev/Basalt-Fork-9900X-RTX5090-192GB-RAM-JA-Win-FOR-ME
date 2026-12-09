@@ -1,68 +1,41 @@
-# Lane A · Haru checkpoint converter
+# Lane B — Haru backbone
 
-Branch `haru/a-converter`, based on `d82ce46cd`. The official ModelOpt checkpoint and the fused BF16 fallback both use the Basalt v2 qwen35moe writer. The real-sample CPU check found zero differing float32 bit patterns across 28,311,552 decoded weights. A full release pack has not been built.
+Prepared and built the qwen35moe engine changes on Windows from Basalt `d82ce46cdbf2d67df1ea03e89d75f58dc5613e23`. GPU execution, model loading and end-to-end speech were reserved for later validation. The design preceded implementation in [DESIGN.md](DESIGN.md).
 
-## Deliverables and integration
+## Implementation and interfaces
 
-- `tools/convert/convert.py` detects Haru at the normal checkpoint entry point and supports a header-only dry run. `tools/convert/checkpoint_qwen35moe.py` owns the Haru tensor plan, expert layout and head-row extraction. It reuses `checkpoint._expert_job` / `nvfp4_rows` for ModelOpt and the existing MoE rounding path for BF16. `tools/convert/checkpoint_qwen35.py` shares the GDN permutations, dense conversion, tokenizer and pack writer across the two families.
-- `docs/model-file/haru.md` specifies the pack API. The model-file index and changelog link it. `tools/convert/test_checkpoint_haru.py` covers both release inventories, real expert bytes and two synthetic end-to-end conversions.
-- Engine handoff: read `blk.N.exp_probs_b.bias` (F32 [256], one per layer) only when choosing the eight experts. Apply softmax to the original selected logits. Metadata records the actual zero draft layers. There are 64 GDN value heads. Routing, GDN kernels and expert tiering are engine work.
-- Sidecar handoff: the pack carries both `haru.{model,user}_audio_proj.*` sets and both `haru.latent_*` buffers in the dense tensor directory. Original `head.*`/MeanFlow and `codec.*` stay in the sidecar safetensors because the Python sidecar executes them. The supplied audio artifact already has all these weights, so no extra sidecar file is written.
-- The default head is FP8 with per-row F32 scales. For the two precision-sensitive logits, `haru.output_control.weight` contains the original BF16 PAD then EOP rows, contiguous in that order. Model config gives speech PAD 248076, EOP 248071, EOS 248044. Reading the supplied tokenizer and running the existing tokenizer extraction confirmed that its named pad token is 248044 and its named EOS is 248046. The pack preserves the tokenizer metadata and stores the three model IDs separately.
+- **Expert placement.** `src/models/qwen35/adapter.cpp` opens the shared `core::ExpertTier` when the routed section will not fit contiguously on the main device. Dense execution in `src/dense/{model,forward,session}.cpp` stages the distinct routed blobs from their homes for each batch and uses the existing main-device products. Prompt and window stages have separate storage. The tiered path uses eager execution to read routes. Optional peers provide expert storage. The all-device path retains its contiguous layout. Haru's 3072-wide, 1024-FFN experts and 64 value heads required kernel changes in `src/kernels/cuda/{moe_ffn,moe_tile,dense_ops,gdn_prompt,gdn_window}.cu`.
+- **Selection.** Per-layer `blk.N.exp_probs_b.bias` is optional, finite F32[E]. The loader treats all-zero bias as absent and uses the legacy router. With nonzero bias, the common MoE dispatch used by prompt and decode takes the top eight biased FP32 scores and normalizes the eight original logits. The shared expert gate remains independent. Kernel-level test cases are in `tests/kernels/{moe_ffn_parity,dense_ops_parity,gdn_seg_split_parity}.cpp`.
+- **Step and prefill.** Public C++ entry in `include/basalt/model/adapter.hpp`, implementation in `src/dense/session.cpp`. Call `session.embedding_step(pos, tokens, extra, hidden, logits, ids, selected)` with host spans. One token advances a frame. Multiple tokens prefill and return the last position. Supply contiguous FP32 extra rows, or an empty span for text. For mixed text/audio prefixes use zero rows at text positions. The engine adds extras to the original BF16 embeddings in FP32 before the existing dense row-input conversion. The caller supplies a hidden buffer of model width. The optional full logits buffer has vocabulary width. Requested control ids require original head rows in the pack. Their FP32 dot products with the returned final-normalized hidden state populate `selected` and replace those entries in any requested full logits. For Haru these are the PAD/EOP rows from `haru.output_control.weight` and the ids in `haru.pad_token_id` and `haru.eop_token_id`. No arbitrary exact head rows are inferred from the quantized head. Use a single backbone with drafting disabled.
+- **Serve integration.** `serve/engine/process.py` drives an engine subprocess. This change exposes the C++ method. A binary IPC command and Python caller still need integration. Proposed payload is slot id, position, token ids, optional contiguous FP32 rows, desired control ids and a full-logits flag. Return final hidden, selected scores in request order and optional full logits. Lane D can map one token to `step` and a token batch to `prefill`, serialize calls per slot and discard a slot after a partial device failure. A single Haru extra row occupies 12,288 bytes.
 
-## Weight parity and activation scales
+## Build and tests performed
 
-Source sample SHA-256: `cead6cfdd36c1eced5d40a7c1d3d2496a8e4f309679e97394759b6212ee61b83`. Sampled layer 0, experts 0, 1 and 255, gate/up/down in each. The test feeds those tensors through the production expert writer and independently decodes the checkpoint planes and the resulting blob using NumPy. It multiplies by the matrix scales read separately from each representation, then compares the float32 arrays as uint32. Maximum absolute difference was zero, including the matrices with exceptionally small down input scales.
+Toolchain: MSVC 19.44, CUDA 13.1.80, CMake 4.4.3, Ninja, Release, sm_120. All build outputs were inside this lane. The launcher set CUDA_VISIBLE_DEVICES to the empty string, TMP/TEMP to the lane's build-haru/tmp and CUDA_PATH to the CUDA 13.1 toolkit. After calling the following vcvars script, the configure, build and CPU test commands were:
 
-ModelOpt pairs consecutive input columns low then high. Basalt groups the same row into 64 inputs, with four scale bytes and four subblocks whose eight bytes pair inputs j and j+8. Neither rows nor matrices transpose. All sampled block scales are finite nonnegative E4M3, so the raw bytes also encode Basalt UE4M3. The tail is the original gate, up and down `weight_scale_2` and F32 zero, followed by 128 zero bytes. Gate and up have equal scale bits in each sampled expert. All nine matrix scales and the padding matched. The type-45 dense planes layout is unnecessary for the routed blobs.
-
-The bit comparison models signed E2M1 zero on both sides. The blob preserves that sign bit. Basalt's separate plain-C ggml dot/dequant reference uses a doubled integer codebook and half scale, which canonicalizes the negative-zero code to positive zero. A third NumPy decode mirrors the native artifact/dequant.hpp integer LUT and half scale. It differs from ModelOpt on exactly 3,387,867 float32 sign bits, all zeros. Every numeric value agrees. No native CUDA output is implied by the file-level comparison.
-
-| Layer 0 expert | gate/up weight_scale_2 | down weight_scale_2 | gate/up input_scale | down input_scale |
-| ---: | ---: | ---: | ---: | ---: |
-| 0 | 0.00111607148 | 0.000174386165 | 0.0180431549 | 5.22250218e-7 |
-| 1 | 0.000581287197 | 0.000342959451 | 0.0180431549 | 8.37303347e-8 |
-| 255 | 0.000531877798 | 0.000161307195 | 0.0179501493 | 4.17232513e-7 |
-
-The converter validates the presence, shape and dtype of the ModelOpt input scales and omits their payload. The shipped Qwen decode path uses FP16 expert operands and FP32 accumulation (`src/kernels/cuda/moe_tile.cu`). Chunked prefill DOES quantize activations to NVFP4. It computes fresh per-row scales and per-16 block scales both before gate/up and after SwiGLU (`src/dense/forward.cpp`, `src/prefill/moe_fp4.cu`). Neither consumes the learned per-expert scale. Official CUTLASS serving retains it. The observed down scales imply calibrated maxima of approximately 0.000225–0.00140 if the documented divisor 2688 applies directly. Possible explanations include calibration of a scaled intermediate or very small training activations. The stored scalars alone cannot establish the cause or the inference effect.
-
-## Capacity from headers
-
-| Default pack or sidecar component | Bytes | GiB |
-| --- | ---: | ---: |
-| Routed experts, including scales and padding | 65,231,585,280 | 60.752 |
-| Dense section including internal alignment, audio projectors and two exact rows | 7,294,398,464 | 6.793 |
-| Whole pack estimate, including tokenizer, metadata and outer alignment | ~72.56 billion | 67.57 |
-| External head.* and codec.* tensor payload alone | 2,419,976,706 | 2.254 |
-
-5,308,560 bytes per expert × 256 × 48. The header inventory sums to 65,230,110,720 input expert bytes, or 60.750 GiB. The contract's 62.2 GiB rough figure is higher. The discrepancy is already present before conversion. Category grouping or an earlier estimate is a possible cause. There was no compression of the expert codes. The two audio projectors and latent buffers occupy 38,572,036 bytes inside the dense section. The ~28 MiB pack overhead estimate is based on extracting the actual release tokenizer and accounting for section alignment and vocabulary metadata.
-
-An all-host expert tier requires about 60.75 GiB of weight storage. About 6.79 GiB of packed dense weights would be candidates for GPU residency if the projectors share that device. This excludes runtime expansion/copies, expert cache, scratch, KV/GDN state, and sidecar allocations. The current `src/models/qwen35/adapter.cpp::plan_experts` requests one device allocation for all routed blobs. It cannot achieve this placement on a 32 GiB card at the base revision.
-
-## CPU validation
-
-From the lane root, using the supplied venv. Python bytecode writes were disabled, and test temporary files were directed under the lane. Windows PowerShell initially removed an environment variable assigned the empty string. Subsequent runs used Win32 SetEnvironmentVariableW to propagate an actual empty CUDA_VISIBLE_DEVICES, verified inside Python. All executed numerical checks used CPU NumPy. No CUDA kernel, torch GPU call, fp4q_cuda call in tests, server operation or model download was performed.
-
-```powershell
-& ..\venv\Scripts\python.exe -B -m unittest discover -s tools/convert -p test_checkpoint_haru.py -v
-& ..\venv\Scripts\python.exe -B -m unittest discover -s tools/convert -p test_checkpoint_qwen35.py -v
-& ..\venv\Scripts\python.exe -B tools/convert/convert.py --checkpoint ../meta/haru-nvfp4 --dry-run --headers ../meta/headers-nvfp4.json
-& ..\venv\Scripts\python.exe -B tools/convert/convert.py --checkpoint ../meta/haru-bf16 --dry-run --headers ../meta/headers-bf16.json
-git diff --check
+```bat
+call "E:\Development\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44
+cmake -S . -B build-haru -G Ninja -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_CUDA_COMPILER_FORCED=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=qwen35moe -DPython3_EXECUTABLE=D:/tmp/basalt-higurashi/venv/Scripts/python.exe -DIQ_FIXTURE_PYTHON=D:/tmp/basalt-higurashi/venv/Scripts/python.exe
+set LINK=/LIBPATH:"%CUDA_PATH%\lib\x64"&& cmake --build build-haru --target basalt moe_ffn_parity gdn_seg_split_parity dense_ops_parity qwen35_linear_types_test qwen35_split_plan_test qwen35_embedding_step_test -j 6
+ctest --test-dir build-haru -L cpu -R "^(qwen35_linear_types_test|qwen35_split_plan_test)$" --output-on-failure
 ```
 
-Results: 3 Haru tests passed with both optional fixtures present. They include synthetic CLI conversion, pack readback and fused BF16 rounding on CPU, the nine real-matrix comparisons and both release header plans. All 29 existing Qwen3.5 regression tests passed. Both dry runs produced the sizes above. Whitespace check passed.
+Configure and build exited 0. Forcing the compiler setting skipped CMake's executable CUDA device probe. The explicit linker library path resolved an initial missing cudadevrt.lib while retaining the MSVC system libraries. Both CPU tests passed (2/2, 0.05 s). The three kernel parity executables and the new `tests/models/qwen35/embedding_step_test.cpp` were compiled only. See `build-haru/configure-tests.log` and `build-haru/verified-build.log`. The five changed CUDA units were also compiled serially with nvcc --time. Build evidence establishes compilation and linkage only.
 
-## Pending work and ordered GPU validation
+## Sizing and open questions
 
-The full shards were unavailable by design. Header coverage establishes tensor shapes and byte counts. It cannot validate weight values, complete-file checksums, loadability, quality or latency. The full checkpoint also needs its own tokenizer.json for conversion (the local metadata-only BF16 directory lacks it). No packages were installed.
+- The NVFP4 index accounts for 65,230,110,720 bytes of routed tensors. The planned native layout uses 5,308,560 bytes/expert × 256 experts × 48 layers = 65,231,585,280 bytes (60.752 GiB). This is below the contract's rough 62 GiB estimate. Device allocations, scratch, OS headroom and actual host residency still need measurement.
+- With every selected expert staged from RAM, a one-row pass transfers about 1.90 GiB across 48 layers. At 7.5 frames/s that implies 15.29 GB/s of expert payload alone, before synchronization and other work. Actual placement and end-to-end frame latency remain open.
+- In the layer-zero sample, gate/up input scales for experts 0 and 255 are about 0.01804 and 0.01795. Down input scales for experts 0, 1 and 255 are 5.22e-7, 8.37e-8 and 4.17e-7. Their much smaller magnitudes may reflect intermediate-activation calibration. Basalt's W4A16 decode and dynamic two-term FP4 prefill do not consume those static per-expert activation scales. Comparison with an independent reference is required to assess the numerical effect. Original control-head accumulation order also needs comparison with the official runtime.
 
-1. Before GPU work, convert the full NVFP4 release, verify section digests and actual sizes, and stream-compare every packed expert against its source. Check the two extracted control rows and a representative set of GDN permutations. Repeat the BF16 conversion if this release will be served.
-2. After the Haru geometry, biased router and host-tier loader land, load the pack with explicit RAM/GPU placement. Record actual host and device allocations and check that the configured GPU cache and the audio sidecar fit simultaneously.
-3. Compare gate/up/down GPU products and SwiGLU outputs for the sampled experts against CPU dequantized weights and the official per-expert CUTLASS activation path. Measure actual down-input ranges, saturations and relative/absolute errors. Test both single-frame decode and chunked prefill.
-4. Replay identical speech prompt/frame embeddings through the reference and Basalt. Verify selected experts, unbiased routing probabilities, hidden states and FP32 PAD/EOP logits using the saved rows. Quantify quality differences from the learned activation scales, dense Q8 projections and rounded ordinary head before deciding whether a calibrated activation path is needed.
-5. With cache placement and power fixed, compare end-to-end speech behavior and frame latency. Preserve the native NVFP4 build and BF16 fallback as distinct baselines. No KLD, performance, real-time or end-to-end speech claim is made here.
+## Ordered GPU validation handoff
 
-## Commit status
+1. Start with the local Qwen3.6-35B-A3B qwen35moe pack. Freeze a fixed prompt, continuation, baseline revision and full FP32 logits. Compare the candidate with absent bias, then the same pack with an explicit all-zero per-layer bias. Require bit identity against baseline for prefill and decode, including window execution.
+2. On the 35B pack run `qwen35_embedding_step_test.exe <35B-pack>` with enough free VRAM for its all-GPU case. Require identical outputs for all-GPU vs forced RAM, verify reported homes, compare empty/zero additive input with native text and check that a nonzero historical row affects continuation. Repeat with mixed placement, optional storage peers and interleaved slots. Record peak RAM/VRAM and exercise slot release/reset.
+3. Run the compiled kernel parity targets, including the Haru case of moe_ffn_parity. Compare biased selection and original-logit softmax to the independent reference for near ties, deliberate route flips, prompt, single decode and multirow windows. Check the 64-head gated and segmented paths. Repeat fixed-context full-engine comparisons with heterogeneous layer biases.
+4. Load Lane A's actual Haru pack with one slot and speculation disabled. Confirm 48 layers, correct expert homes and control tensor metadata. Compare text and mixed audio prefill, one-frame decode, final-normalized hidden and both control scores against independent reference outputs from the original weights. Compare the normal full-head scores separately. Exercise cache continuity across frames and slot reset.
+5. Measure paired quality (KLD/PPL on fixed inputs and actual hidden/MeanFlow audio outputs), then warm streamed latency including transfer, synchronization and sidecar. Record p50/p95 against 133 ms per frame, alongside residency and transfer measurements. No GPU parity, quality or timing result has been claimed here.
 
-The work remains in the lane working tree. The sandbox marks this lane's .git directory read-only. The escalation service rejected both attempts to obtain approval to stage the files, returning `approval request failed`. The requested local commit is pending. Intended title: `convert: pack Haru ModelOpt and BF16 checkpoints`. Intended final trailer: `Co-Authored-By: Codex <noreply@openai.com>`.
+## Git handoff
+
+The protected Git index prevented staging on `haru/b-backbone`. Approval review rejected the request to stage and commit with ?approval request failed?. The work remains in the lane working tree. A transferable diff including this report, design and tests is in `build-haru/lane-b-backbone.patch`.
