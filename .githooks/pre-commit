@@ -1,0 +1,23 @@
+#!/bin/sh
+. "$(git rev-parse --show-toplevel)/.githooks/private-patterns.sh"
+
+failed=0
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+
+blocked=$(printf '%s\n' "$staged" | grep -E '^(agent-reports|\.claude)/')
+if [ -n "$blocked" ]; then
+    printf 'pre-commit: agent working files are staged:\n%s\n' "$blocked" >&2
+    failed=1
+fi
+
+hits=$(git diff --cached -U0 --no-color --no-ext-diff --diff-filter=ACMR |
+    awk '/^\+\+\+ b\//{file=substr($0,7); next} /^\+/{print file ": " substr($0,2)}' | match_private)
+if [ -n "$hits" ]; then
+    printf 'pre-commit: added lines name a local path or machine:\n%s\n' "$hits" >&2
+    failed=1
+fi
+
+if [ $failed -ne 0 ]; then
+    echo 'Remove them, or commit with --no-verify if the match is intended.' >&2
+    exit 1
+fi
