@@ -115,6 +115,26 @@ int main() {
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
     }
+    // a segment size and an elastic tail together: head segments of that size, then the granule-sized tail
+    {
+        basalt::core::ExpertCache c;
+        std::string err;
+        constexpr int64_t kTail = 20ll << 20;
+        c.set_segment_bytes(kSeg);
+        c.set_elastic_tail(kTail);
+        if (!c.open(kSlots, 4, 64, kBlob, err)) return fail("both open", err);
+        const int64_t head = c.full_bytes() - c.elastic_bytes();
+        if (!c.segmented() || c.elastic_bytes() < kTail - (2ll << 20) || c.elastic_bytes() > kTail || c.segment_bytes() < kSeg)
+            return fail("both sizes");
+        if (!fill(c, 0, kSlots, kBlob)) return fail("both fill");
+        // a keep inside the tail shrinks by granules; one inside the head keeps that head segment whole
+        const int64_t in_tail = head + c.elastic_bytes() / 2;
+        if (!c.shrink(in_tail, err) || c.mapped_bytes() > in_tail + (2ll << 20) || c.mapped_bytes() < in_tail)
+            return fail("both tail shrink", err);
+        if (!c.shrink(kSeg + 1, err) || c.mapped_bytes() != 2 * kSeg || !check(c, c.slots(), kBlob))
+            return fail("both head shrink", err);
+        if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots) return fail("both grow", err);
+    }
     // the default (no segment size): one allocation, shrink refused
     basalt::core::ExpertCache d;
     std::string err;
