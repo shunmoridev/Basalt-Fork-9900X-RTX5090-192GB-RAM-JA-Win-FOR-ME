@@ -1,5 +1,5 @@
 """A whole qwen35moe pack (Qwen3.5-family hybrid: GDN and gated attention layers, a routed-expert SwiGLU FFN with a gated
-shared expert) from a BF16 checkpoint, for tools/convert/convert.py. The layers, norms, head and embedding follow
+shared expert) from a BF16 or Haru ModelOpt checkpoint, for tools/convert/convert.py. The layers, norms, head and embedding follow
 checkpoint_qwen35.py; what is added:
 
   experts / experts.layout       the routed experts rounded once to NVFP4 (ggml type 40), the 27B pack's rounding: per
@@ -17,6 +17,10 @@ Needs numpy.
 """
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+
 import numpy as np
 
 import checkpoint as C
@@ -28,7 +32,6 @@ ARCH = "qwen35moe"
 EXPERTS_PER_JOB = 4
 BLOB_ALIGN = 144   # lcm(36, 16): MMQ strides experts in whole 36-byte blocks, and reads them 16-byte aligned
 MTP_PREFIX = "mtp.layers.0."
-LAYER_PREFIX = "model.language_model.layers."
 
 # the dense plan's rules without its FFN, plus the MoE FFN's tensors (the routed experts are not a plan tensor: see Plan.experts)
 MOE_RULES = {k: v for k, v in Q.LAYER.items() if not k.startswith("mlp.")}
@@ -56,7 +59,9 @@ def _expert_job(args):
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
             gs = Q.fp4q_global(float(np.abs(x).max()))
-            done = fp4q_cuda.rows_bf16(u, rows, cols, gs)
+            done = None
+            if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+                done = fp4q_cuda.rows_bf16(u, rows, cols, gs)
             codes, sc = done if done is not None else Q.fp4q_rows(x, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
@@ -77,7 +82,7 @@ class MoePlan(Q.Plan):
         mtp = [k for k in ck.t if k.startswith("mtp.")]
         return [k for k in [k for k in ck.order if not k.startswith("mtp.")] + mtp if not k.rpartition(".mlp.")[2].startswith("experts")]
 
-    def __init__(self, ck, head=None):
+    def __init__(self, ck, head=None, *, headers_only=False):
         tc = ck.text
         self.experts = {}      # layer id (block_count for the next-token block) -> (gate_up_proj, down_proj) tensor
                                # names, or the layer's prefix when its experts are stored one by one
@@ -85,20 +90,32 @@ class MoePlan(Q.Plan):
         if int(tc["num_experts_per_tok"]) > self.n_expert or int(tc.get("shared_expert_intermediate_size", 0)) != self.ff:
             raise S.ConvertError("config.json: the routed and shared experts differ in width, which the pack does not hold")
         n_layers = int(tc["num_hidden_layers"])
-        for layer, prefix in [(l, f"{LAYER_PREFIX}{l}.") for l in range(n_layers)] + \
+        self.nvfp4_layers = set()
+        for layer, prefix in [(l, f"{self.LAYER_PREFIX}{l}.") for l in range(n_layers)] + \
                 ([(n_layers, MTP_PREFIX)] if int(tc.get("mtp_num_hidden_layers", 0)) == 1 else []):
             names = tuple(prefix + k for k in EXPERT_KEYS)
             if names[0] not in ck.t and prefix + "mlp.experts.0.gate_proj.weight" in ck.t:   # the experts one by one
+                packed = ck.t[prefix + "mlp.experts.0.gate_proj.weight"][2] == "U8"
+                if packed:
+                    self.nvfp4_layers.add(layer)
                 for e in range(self.n_expert):
                     for k, shape in (("gate_proj", (self.ff, self.hidden)), ("up_proj", (self.ff, self.hidden)),
                                      ("down_proj", (self.hidden, self.ff))):
-                        ck.need(f"{prefix}mlp.experts.{e}.{k}.weight", "BF16", shape)
+                        base = f"{prefix}mlp.experts.{e}.{k}."
+                        rows, cols = shape
+                        if packed:
+                            ck.need(base + "weight", "U8", (rows, cols // 2))
+                            ck.need(base + "weight_scale", "F8_E4M3", (rows, cols // 16))
+                            ck.need(base + "weight_scale_2", "F32", ())
+                            ck.need(base + "input_scale", "F32", ())
+                        else:
+                            ck.need(base + "weight", "BF16", shape)
                 self.experts[layer] = prefix
                 continue
             ck.need(names[0], "BF16", (self.n_expert, 2 * self.ff, self.hidden))
             ck.need(names[1], "BF16", (self.n_expert, self.hidden, self.ff))
             self.experts[layer] = names
-        super().__init__(ck, head)
+        super().__init__(ck, head, headers_only=headers_only)
         if self.ff % 64 or self.hidden % 64:
             raise S.ConvertError("NVFP4 expert rows must be whole 64-value blocks")
         mats = (self.ff, self.hidden), (self.ff, self.hidden), (self.hidden, self.ff)
@@ -109,7 +126,7 @@ class MoePlan(Q.Plan):
 
     def make_kv(self, name):
         tc = self.ck.text
-        kv = Q.model_kv(self.ck, name, ARCH)
+        kv = Q.model_kv(self.ck, name, ARCH, vision=self.VISION)
         A = ARCH + "."
         kv.pop(A + "feed_forward_length", None)
         kv.update({
@@ -131,16 +148,31 @@ class MoePlan(Q.Plan):
         return ((str(gp), goff + (2 * e) * ff * hidden * 2), (str(gp), goff + (2 * e + 1) * ff * hidden * 2),
                 (str(dp), doff + e * hidden * ff * 2))
 
+    def _packed_mats(self, layer, e):
+        mats = []
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            base = f"{self.experts[layer]}mlp.experts.{e}.{proj}."
+            w, s, g = (self.ck.t[base + k] for k in ("weight", "weight_scale", "weight_scale_2"))
+            mats.append(((w[0], w[1], w[3]), (s[0], s[1], s[3]), g[:2]))
+        return mats
+
     def _chunks(self, pool, layers):
-        def jobs():
-            for l in layers:
-                for e0 in range(0, self.n_expert, EXPERTS_PER_JOB):
-                    run = [(e, self._expert_mats(l, e)) for e in range(e0, min(e0 + EXPERTS_PER_JOB, self.n_expert))]
-                    yield (run, self.ff, self.hidden, self.pad)
-        for b in S.bounded_imap(pool, _expert_job, jobs(), 4 * 24):
-            if isinstance(b, str):
-                raise S.ConvertError(b)
-            yield b
+        def bf16_jobs(l):
+            for e0 in range(0, self.n_expert, EXPERTS_PER_JOB):
+                run = [(e, self._expert_mats(l, e)) for e in range(e0, min(e0 + EXPERTS_PER_JOB, self.n_expert))]
+                yield (run, self.ff, self.hidden, self.pad)
+        for l in layers:
+            packed = l in self.nvfp4_layers
+            if packed:
+                tasks = (([self._packed_mats(l, e)], 1) for e in range(self.n_expert))
+            else:
+                tasks = bf16_jobs(l)
+            for b in S.bounded_imap(pool, C._expert_job if packed else _expert_job, tasks, 4 * 24):
+                if isinstance(b, str):
+                    raise S.ConvertError(b)
+                yield b
+                if packed:
+                    yield bytes(self.pad)
 
     def _layout(self, layers):
         total = len(layers) * self.n_expert * self.blob
@@ -157,13 +189,124 @@ class MoePlan(Q.Plan):
             if w.entries[-1][2] != total:
                 raise S.ConvertError(f"{name}: {w.entries[-1][2]} bytes written, {total} planned")
             job.bytes(name + ".layout", layout)
+        source = []
+        if self.nvfp4_layers:
+            source.append("ModelOpt NVFP4 repacked without rounding; input_scale unused")
+        if len(self.nvfp4_layers) < len(self.experts):
+            source.append("BF16 gate/up/down rounded once: per matrix the tensor scale amax / (6 x 448), "
+                          "per 16 values the UE4M3 scale of least squared error among half to four times "
+                          "amax / 6, E2M1 to nearest")
         return {"experts": {
             "format": "nvfp4", "count": self.n_expert, "used": int(self.ck.text["num_experts_per_tok"]), "ff": self.ff,
-            "blob_bytes": self.blob, "layers": len(main), "mtp_layers": len(mtp),
-            "source": "the checkpoint's BF16 mlp.experts.gate_up_proj (gate rows, then up) and down_proj, rounded once: per "
-                      "matrix the tensor scale amax / (6 x 448), per 16 values the UE4M3 scale of least squared error among "
-                      "half to four times amax / 6, E2M1 to nearest"}}
+            "blob_bytes": self.blob, "layers": len(main), "mtp_layers": len(mtp), "source": "; ".join(source)}}
+
+
+class HaruPlan(MoePlan):
+    LAYER_PREFIX = "lm.layers."
+    V_HEADS = 64
+    VISION = False
+    GLOBALS = {
+        k.replace("model.language_model.", "lm."): v for k, v in Q.GLOBAL.items() if not k.startswith("mtp.")
+    }
+    CONTROL_ROWS = "haru.output_control.weight"
+
+    def keys(self, ck):
+        return (k for k in super().keys(ck) if k not in self.extra and not k.startswith(("head.", "codec.")))
+
+    def __init__(self, ck, head=None, *, headers_only=False):
+        # The preview config declares a draft block, but neither release ships draft weights.
+        if any(k.startswith("mtp.") for k in ck.t):
+            raise S.ConvertError("Haru preview: unexpected MTP weights")
+        ck.text = dict(ck.config["lm"], mtp_num_hidden_layers=0)
+        hidden, latent = int(ck.text["hidden_size"]), int(ck.config["latent_dim"])
+        vocab = int(ck.text["vocab_size"])
+        ck.need("lm_head.weight", "BF16", (vocab, hidden))
+        ck.need("lm.embed_tokens.weight", "BF16", (vocab, hidden))
+        self.control_ids = [int(ck.config[k]) for k in ("pad_token_id", "eop_token_id")]
+        if any(i < 0 or i >= vocab for i in self.control_ids):
+            raise S.ConvertError("Haru control token outside vocabulary")
+        self.extra = {}
+
+        def add(src, name, dtype, shape):
+            ck.need(src, dtype, shape)
+            self.extra[src] = Q.Tensor(name, dtype, src, "id", list(reversed(shape)) or [1])
+
+        for i in range(int(ck.text["num_hidden_layers"])):
+            add(f"lm.layers.{i}.mlp.expert_bias", f"blk.{i}.exp_probs_b.bias", "F32", (ck.text["num_experts"],))
+        for stream in ("model_audio_proj", "user_audio_proj"):
+            for suffix, shape in (("fc1.weight", (hidden, latent)), ("fc2.weight", (hidden, hidden)),
+                                  ("fc1.bias", (hidden,)), ("fc2.bias", (hidden,)), ("norm.weight", (hidden,))):
+                name = stream + "." + suffix
+                add(name, "haru." + name, "BF16", shape)
+        for name in ("latent_scale", "latent_bias"):
+            add(name, "haru." + name, "BF16", ())
+        super().__init__(ck, head, headers_only=headers_only)
+        self.tensors.update((t.name, t) for t in self.extra.values())
+        self.tensors[self.CONTROL_ROWS] = Q.Tensor(self.CONTROL_ROWS, "BF16", "lm_head.weight", "id", [hidden, 2])
+
+    def float_bytes(self, name):
+        if name == self.CONTROL_ROWS:
+            p, offset = self.ck.t["lm_head.weight"][:2]
+            width = self.hidden * 2
+            with p.open("rb") as f:
+                rows = []
+                for token in self.control_ids:
+                    f.seek(offset + token * width)
+                    row = f.read(width)
+                    if len(row) != width:
+                        raise S.ConvertError("short Haru control head row")
+                    rows.append(row)
+            return b"".join(rows)
+        t = self.tensors[name]
+        if t.src in self.extra and not self.ck.t[t.src][3]:
+            # Pack scalar buffers as one BF16 element in the tensor directory.
+            return self.ck.raw(t.src).tobytes()
+        return super().float_bytes(name)
+
+    def make_kv(self, name):
+        kv = super().make_kv(name)
+        kv.update({"haru.pad_token_id": self.control_ids[0], "haru.eop_token_id": self.control_ids[1],
+                   "haru.eos_token_id": int(self.ck.text["eos_token_id"])})
+        return kv
+
+
+def dry_run(checkpoint, headers, head=None):
+    """Plan from saved shard headers. Expert and dense payload sizes use the production layout."""
+    ck = C.Checkpoint.__new__(C.Checkpoint)
+    ck.dir = Path(checkpoint)
+    ck.config = json.loads((ck.dir / "config.json").read_text(encoding="utf-8"))
+    if ck.config.get("model_type") != "haru":
+        raise S.ConvertError("header-only planning requires a Haru checkpoint config")
+    ck.t = {}
+    for key, v in json.loads(Path(headers).read_text(encoding="utf-8")).items():
+        lo, hi = v["data_offsets"]
+        ck.t[key] = (ck.dir / v["shard"], lo, v["dtype"], v["shape"], hi - lo)
+    ck.order = sorted(ck.t, key=lambda k: ck.t[k][:2])
+    plan = HaruPlan(ck, head, headers_only=True)
+    size = 0
+
+    def tensor(name, dtype, shape, n):
+        nonlocal size
+        size += (-size) % Q.TENSOR_ALIGN + n
+        print(f"{name}\t{dtype}\t{shape}\t{n}")
+
+    for name, t in plan.tensors.items():
+        tensor(name, t.type_name, t.ne, t.expected_bytes())
+        if t.form in ("F8Q", "FP4Q"):
+            rows = t.ne[1] if t.form == "F8Q" else 1
+            tensor(name.removesuffix(".weight") + ".scale", "F32", [rows], rows * 4)
+    routed, layout = plan._layout(range(plan.n_layers))
+    print(f"experts\t{plan.n_layers} layers x {plan.n_expert} experts x {plan.blob} bytes\t{routed}")
+    print(f"experts.layout\t{len(layout)} bytes")
+    print(f"gguf (dense tensors including audio projectors and control rows)\t{size} bytes")
+    # Preview tokenizer sections, vocabulary repeated in meta, and outer section alignment (~28 MiB).
+    print(f"estimated pack: {(routed + size + (28 << 20)) / 2**30:.3f} GiB "
+          f"(includes ~28 MiB tokenizer, metadata and alignment)")
 
 
 def build(a, Job, fingerprint, die) -> None:
-    Q.build(a, Job, fingerprint, die, MoePlan)
+    config = json.loads((Path(a.checkpoint) / "config.json").read_text(encoding="utf-8"))
+    if not a.name and config.get("model_type") == "haru":
+        a.name = Path(a.checkpoint).resolve().name
+    cls = HaruPlan if config.get("model_type") == "haru" else MoePlan
+    Q.build(a, Job, fingerprint, die, cls)
