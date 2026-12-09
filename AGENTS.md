@@ -15,3 +15,4 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+- **Keep work reports out of the repository.** Write session reports, handoff notes, logs and other agent working files under `agent-reports/` (gitignored). Committed docs, commit messages, and issue and PR text name no local paths, drive letters, machine names or user names.
