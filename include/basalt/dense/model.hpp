@@ -233,7 +233,8 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 /// one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
 /// Prompt and decode scratch bytes for routed experts across `sessions`, including staging if `tiered`. Zero without routed experts.
-uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered);
+/// Set `all_qat` when every loaded routed layer has per-expert activation scales.
+uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered, bool all_qat = false);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)

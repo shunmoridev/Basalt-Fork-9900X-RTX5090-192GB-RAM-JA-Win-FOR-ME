@@ -1,7 +1,7 @@
 """Haru-122B-A10B's full-duplex speech server: the official web client and protocol (haru.server.DemoServer) with the
 backbone in a basalt-haru process and the codec, projectors and MeanFlow head in this process (on the GPU by default).
 
-    python serve/haru/haru_server.py --pack Haru-NVFP4.basalt --audio-weights haru-audio-parts.safetensors         --release-dir Haru-122B-A10B-Preview-NVFP4 [--engine-bin bin/basalt-haru] [--port 8998]
+    python serve/haru/haru_server.py --pack Haru-NVFP4.basalt --audio-weights RELEASE --release-dir RELEASE
 
 --release-dir is the release's directory (config.json, tokenizer.json). HARU_SRC names the official Haru package
 directory (github.com/higurashi-ai/Haru, haru/) when it is not installed. See docs/models/haru.md.
@@ -11,6 +11,7 @@ import sys
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 if os.environ.get("HARU_SRC"):
     sys.path.insert(0, os.environ["HARU_SRC"])
@@ -20,6 +21,7 @@ import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 
 import torch
@@ -28,10 +30,10 @@ from tokenizers import Tokenizer
 from haru.backends import SessionSettings
 from haru.config import HaruConfig
 from haru.sampling import DryConfig, DryState, StreamDetokenizer, sample_token
-from haru.server import DemoServer, ServerOptions
+from haru.server import CLIENT_SILENCE_SECONDS, DemoServer, ServerOptions
 from haru.session import Frame
 
-from engine import BasaltEngine, BasaltSlot, DummySlot, EngineSlot
+from serve.haru.engine import BasaltEngine, BasaltSlot, DummySlot, EngineSlot
 from fake_audio import FakeAudio
 
 
@@ -68,18 +70,18 @@ class Conversation:
         s = self.settings
         prompt = self.audio.build_prompt(self.backend.tokenizer, s.system_prompt, s.reference, s.speak_first)
 
-        def rows():
-            for token, model, user, has_model, has_user in zip(
-                prompt.tokens, prompt.model_latents, prompt.user_latents, prompt.model_mask, prompt.user_mask
-            ):
-                extra = None
-                if has_model or has_user:
-                    extra = self.audio.audio_embedding(model if has_model else None, user if has_user else None)
-                yield int(token), extra
-
-        hidden = self.slot.prefill(rows())
+        tokens = prompt.tokens.tolist()
+        model_mask, user_mask = torch.stack((prompt.model_mask, prompt.user_mask)).cpu()
+        if isinstance(self.audio, FakeAudio):
+            extras = [self.audio.audio_embedding(m if hm else None, u if hu else None) if hm or hu else None
+                      for m, u, hm, hu in zip(prompt.model_latents, prompt.user_latents, model_mask, user_mask)]
+        else:
+            audio_rows = iter(self.audio.prompt_embeddings(prompt, model_mask, user_mask))
+            extras = [next(audio_rows) if active else None for active in (model_mask | user_mask).tolist()]
+        del prompt
         if torch.cuda.is_available():   # Release cached voice-encoding blocks for the backbone.
             torch.cuda.empty_cache()
+        hidden = self.slot.prefill(zip(tokens, extras))
         return self._emit(hidden, started)
 
     async def step(self, user_audio):
@@ -135,35 +137,54 @@ class Backend:
         self.device, self.max_context, self.vram_reserve_mib = device, max_context, vram_reserve_mib
         self.slot_factory = slot_factory
         self.engine = None
-        self.spawned = None   # Shutdown needs the process handle even during loading.
+        self.spawned = None
+        self.stopping = False
+        self.spawn_lock = Lock()
+        self.real_audio = None
         self.tokenizer = None
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haru")
 
     async def run(self, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(self.worker, fn, *args)
 
+    def _register(self, engine):
+        with self.spawn_lock:
+            if not self.stopping:
+                self.spawned = engine
+                return
+        engine.kill()
+        raise RuntimeError("Haru server is stopping")
+
     def _load(self):
         self.config = HaruConfig.from_file(self.release_dir / "config.json")
+        tokenizer = Tokenizer.from_file(str(self.release_dir / "tokenizer.json"))
+        vocab = self.config.lm["vocab_size"]
+        if (self.config.hidden_size <= 0 or tokenizer.get_vocab_size() > vocab
+                or any(i is None or not 0 <= i < vocab for i in
+                       (self.config.pad_token_id, self.config.eop_token_id, self.config.eos_token_id))):
+            raise ValueError("invalid Haru vocabulary or hidden size")
         engine = None
+        audio = None
         try:
             if self.pack is not None:   # Before the audio side: the backbone sizes its VRAM tier from what is free then.
                 engine = BasaltEngine(self.engine_bin, self.pack, self.max_context, self.vram_reserve_mib,
-                                      on_spawn=lambda e: setattr(self, "spawned", e))
-                if (engine.hidden_size, engine.vocab) != (self.config.hidden_size, self.config.lm["vocab_size"]) or                         (engine.pad, engine.eop) != (self.config.pad_token_id, self.config.eop_token_id):
+                                      on_spawn=self._register)
+                if (engine.hidden_size, engine.vocab, engine.pad, engine.eop) != (
+                        self.config.hidden_size, vocab, self.config.pad_token_id, self.config.eop_token_id):
                     raise RuntimeError("the pack does not match the release's config.json")
             if not self.fake_audio:
                 import haru_audio
-                self.real_audio = haru_audio.load(self.audio_weights, self.release_dir / "config.json", device=self.device)
-            tokenizer = Tokenizer.from_file(str(self.release_dir / "tokenizer.json"))
+                audio = haru_audio.load(self.audio_weights, self.release_dir / "config.json", device=self.device)
         except BaseException:
-            if engine is not None or self.spawned is not None:   # Release GPU memory and pinned RAM on load failure.
-                (engine or self.spawned).close(timeout=5)
+            if engine is not None:
+                engine.close(timeout=5)
             raise
         if engine is not None:
             self.engine = engine
             self.slot_factory = lambda config, tokenizer: BasaltSlot(engine)
         elif self.slot_factory is None:
             self.slot_factory = DummySlot
+        self.real_audio = audio
         self.tokenizer = tokenizer
 
     async def load(self):
@@ -171,7 +192,7 @@ class Backend:
 
     def ready(self):
         """A lost backbone stays unavailable."""
-        return self.tokenizer is not None and (self.engine is None or self.engine.alive)
+        return not self.stopping and self.tokenizer is not None and (self.engine is None or self.engine.alive)
 
     def _open(self, settings):
         audio = FakeAudio(self.config) if self.fake_audio else self.real_audio.new_session(settings.seed)
@@ -180,22 +201,47 @@ class Backend:
     async def open(self, settings):
         return await self.run(self._open, settings)
 
-    def shutdown(self):
-        """Killing the backbone unblocks the worker before the join."""
-        engine = self.engine or self.spawned
+    def stop(self):
+        with self.spawn_lock:
+            self.stopping = True
+            engine = self.spawned
         if engine is not None:
             engine.kill()
+
+    def shutdown(self):
+        self.stop()
         self.worker.shutdown(wait=True, cancel_futures=True)
+        if self.spawned is not None:
+            self.spawned.close()
+        self.real_audio = None
+
+
+class HaruServer(DemoServer):
+    async def _converse(self, ws, conversation, first):
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(CLIENT_SILENCE_SECONDS) as deadline:
+            class Microphone:
+                async def step(self, pcm):
+                    deadline.reschedule(None)
+                    frame = await conversation.step(pcm)
+                    deadline.reschedule(loop.time() + CLIENT_SILENCE_SECONDS)
+                    return frame
+
+            return await super()._converse(ws, Microphone(), first)
 
 
 def application(backend, **options):
     if backend.pack is not None and options.get("max_sessions", 1) != 1:
         raise ValueError("a basalt-haru backbone holds one conversation: max_sessions must be 1")
-    app = DemoServer(backend, ServerOptions(webrtc="off", **options)).build_app()
+    app = HaruServer(backend, ServerOptions(webrtc="off", **options)).build_app()
+
+    async def stop_child(_app):
+        await asyncio.to_thread(backend.stop)
 
     async def stop_worker(_app):
         await asyncio.get_running_loop().run_in_executor(None, backend.shutdown)
 
+    app.on_shutdown.append(stop_child)
     app.on_cleanup.append(stop_worker)
     return app
 
@@ -205,7 +251,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--release-dir", required=True, help="the release's config.json and tokenizer.json")
     parser.add_argument("--pack", help="the Haru .basalt pack (omit for a dummy backbone)")
-    parser.add_argument("--audio-weights", help="safetensors with codec.*, head.*, *_audio_proj.*, latent_* (omit for fake audio)")
+    parser.add_argument("--audio-weights", help="indexed release directory or audio-only safetensors file (omit for fake audio)")
     parser.add_argument("--engine-bin", default=str(here.parent.parent / "bin" / ("basalt-haru.exe" if os.name == "nt" else "basalt-haru")))
     parser.add_argument("--device", default="cuda", help="the audio side's device (cuda or cpu)")
     parser.add_argument("--max-context", type=int, default=8192, help="positions of one conversation (7.5 a second)")

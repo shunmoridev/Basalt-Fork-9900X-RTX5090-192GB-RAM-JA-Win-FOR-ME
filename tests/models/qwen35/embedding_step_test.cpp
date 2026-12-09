@@ -2,10 +2,12 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/qwen35/adapter.hpp"
+#include "models/qwen35/meta.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -26,15 +28,15 @@ bool same(const std::vector<float>& a, const std::vector<float>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
-std::vector<Output> run(const std::string& path, bool ram) {
+std::vector<Output> run(const std::string& path, int card_copies) {
     model::LoadRequest req;
     req.paths = {path};
     req.max_context = 128;
     req.sessions = 1;
     req.draft = false;
     req.spec = 0;
-    if (ram) {
-        req.diag_tier_vram = 0;
+    if (card_copies > 0) {
+        req.diag_tier_vram = card_copies;
         req.diag_tier_ram = 256;
     }
     const auto adapter = models::qwen35::make_moe_adapter();
@@ -42,10 +44,10 @@ std::vector<Output> run(const std::string& path, bool ram) {
     checked(adapter->start(req, start));
     auto& slot = *start.sessions.at(0);
     const auto& desc = start.model->desc();
-    require(desc.n_embd == 2048 && desc.n_expert == 256, "expected a 35B qwen35moe pack");
     const std::string info = slot.info_words();
     std::printf("%s\n", info.c_str());
-    require((info.find(" host_weight_bytes=0 ") == std::string::npos) == ram, "incorrect placement");
+    require(info.find(" host_weight_bytes=") != std::string::npos &&
+            (info.find(" host_weight_bytes=0 ") == std::string::npos) == (card_copies > 0), "incorrect placement");
     require(info.find("spill_experts=0 ") != std::string::npos, "experts spilled to disk");
     const std::vector<int32_t> ids{37, 11, 87, 56};
     const int32_t next[] = {32};
@@ -82,12 +84,22 @@ std::vector<Output> run(const std::string& path, bool ram) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) return 77;
+    const char* path = argc >= 2 ? argv[1] : std::getenv("BASALT_TEST_QWEN35MOE_PACK");
+    if (!path || !*path) {
+        std::puts("SKIP set BASALT_TEST_QWEN35MOE_PACK to a 35B Qwen35MoE pack");
+        return 77;
+    }
     try {
         core::ModelFile file;
         std::string err;
-        require(file.open(argv[1], err) && file.load_meta(err) && file.register_gguf_view(err), err);
-        const auto gpu = run(argv[1], false), ram = run(argv[1], true);
+        require(file.open(path, err) && file.load_meta(err) && file.register_gguf_view(err), err);
+        const GgufFile gg(path);
+        using namespace models::qwen35;
+        require(is_moe(gg) && key_u(gg, "embedding_length") == 2048 && key_u(gg, "expert_count") == 256,
+                "expected a 35B qwen35moe pack");
+        const auto top_k = key_u(gg, "expert_used_count");
+        require(top_k > 0 && top_k < 256, "invalid router top-k for the tier comparison");
+        const auto gpu = run(path, 0), ram = run(path, (int) top_k);
         for (size_t i = 0; i < gpu.size(); ++i)
             require(same(gpu[i].hidden, ram[i].hidden) && same(gpu[i].logits, ram[i].logits), "tier outputs differ");
     } catch (const std::exception& e) {
