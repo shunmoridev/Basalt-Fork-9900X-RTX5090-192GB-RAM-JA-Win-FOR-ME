@@ -53,7 +53,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - Never amend or force-push shared branches; add new commits.
 - Before opening a PR, search open PRs and issues for the same change. If one already covers it, contribute there or coordinate before opening another.
 - No notes, scratch files or generated reports in the repo.
-- Enable the repo's hooks once per clone with `git config core.hooksPath .githooks`. They reject added lines and commit messages that name a home directory or a drive other than `C:`, and staged files under `agent-reports/` or `.claude/`. Add your own machine name, user name and data paths as local patterns: `git config --add basalt.privatePattern '<ERE>'`.
+- Enable the repo's hooks once per clone with `git config core.hooksPath .githooks`. They reject added lines and commit messages that name a home directory, a drive other than `C:` or a Claude session link, and staged files under `agent-reports/` or `.claude/`. Add your own machine name, user name and data paths as local patterns: `git config --add basalt.privatePattern '<ERE>'`.
 - Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("Basalt") and no em dashes.
 - A PR description lists: what changed, the parity results, the microbench and `basalt-bench` before/after (with the power limit), and the quality-check result. Link or attach the underlying evidence; summary claims alone are not sufficient.
 - Performance evidence includes the candidate and baseline revisions, command and configuration, the ABBA measurements in run order, power limit and expert placement, plus raw output or a durable artifact link.
