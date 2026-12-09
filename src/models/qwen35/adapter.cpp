@@ -447,8 +447,10 @@ private:
         if (!model_) return false;
         if (tier_) {
             core::ExpertTier::Reserve room;
-            // need_b already includes one conversation.
-            room.homes = room.copies = room.beside_homes = need_b + dense::kv_pool_spare(*model_);
+            // need_b already includes one conversation. Its decode window scratch is allocated by now and already out of
+            // the free VRAM the tier reads.
+            const uint64_t window = std::min(need_b, dense::window_scratch_bytes(*model_));
+            room.homes = room.copies = room.beside_homes = need_b - window + dense::kv_pool_spare(*model_);
             if (!tier_->open(room, tier_rows_, plan_, err)) return false;
         }
         if (many) {

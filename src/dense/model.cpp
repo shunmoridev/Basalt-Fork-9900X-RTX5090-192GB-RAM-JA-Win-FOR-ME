@@ -804,6 +804,8 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }
 }  // namespace
 
+uint64_t window_scratch_bytes(const Model& m) { return m.dec_arena.size(); }
+
 uint64_t kv_pool_spare(const Model& m) {
     return (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
 }
