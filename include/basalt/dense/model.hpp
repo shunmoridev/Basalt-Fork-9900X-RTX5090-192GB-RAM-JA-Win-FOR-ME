@@ -195,6 +195,8 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 bool room_for_session(Model& m, uint64_t reserve);
 /// Bytes beyond the KV reserve for later allocations and any pending prompt workspace. Expert tiers must leave these free.
 uint64_t kv_pool_spare(const Model& m);
+/// Device bytes of the decode window's scratch `m` holds already; shared_bytes counts them before the model exists.
+uint64_t window_scratch_bytes(const Model& m);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the
