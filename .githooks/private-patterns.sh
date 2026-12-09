@@ -1,3 +1,4 @@
+# Claude session links are private to the account that ran them.
 # Machine-specific strings (other drives, the machine name, the user name) live only in each clone's
 # git config, so the public tree never lists them: git config --add basalt.privatePattern '<ERE>'
 private_patterns() {
@@ -6,6 +7,7 @@ private_patterns() {
 /home/[A-Za-z0-9._-]+/
 /Users/[A-Za-z0-9._-]+/
 (^|[^A-Za-z0-9])[ABD-Z]:[\/]+[A-Za-z]
+claude\.ai/(code|project|chat|share)
 PATTERNS
     git config --get-all basalt.privatePattern
 }
