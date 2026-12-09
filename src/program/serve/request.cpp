@@ -27,6 +27,12 @@ Flow Request::execute() {
     if (const Flow flow = prepare_prompt(); flow != Flow::proceed) return finish_request(flow);
     if (const Flow flow = restore(); flow != Flow::proceed) return finish_request(flow);
     if (const Flow flow = read_prompt(); flow != Flow::proceed) return finish_request(flow);
+    if (prewarm) {
+        d0 = Clock::now();
+        if (!cancelled) consumed.assign(ids32.begin(), ids32.end() - 1);
+        finish = cancelled ? "cancel" : "warmed";
+        return finish_request(complete());
+    }
     if (const Flow flow = decode(); flow != Flow::proceed) return finish_request(flow);
     return finish_request(complete());
 }

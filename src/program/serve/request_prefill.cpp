@@ -15,6 +15,7 @@ Flow Request::read_prompt() {
 
     req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;
+    phase_temperature = basalt::program::ThinkTemperature(runtime_.o.think_temperatures, req_temperature, ids);
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;
     req_sp.seed = req_seed_given ? req_seed

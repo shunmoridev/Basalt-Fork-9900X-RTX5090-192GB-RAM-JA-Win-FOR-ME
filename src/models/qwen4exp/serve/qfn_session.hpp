@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_session.hpp - a Flash-Next slot as a session of the shared engine: its windows on the engine's
 // verifier over the slot's own state, its cells and running state, its prompt reads and its drafts.
 #pragma once
+#include "dual_drafter.hpp"
 
 #include "qfn_engine.hpp"
 #include <limits>
@@ -30,13 +31,41 @@ public:
     bool timed_windows() const override { return false; }
     bool measured_rounds() const override { return false; }   // one group a round (batch_groups): no split from measured times
     bool full_draft_windows() const override { return true; }
+    bool batch_sampled_drafts() const override {
+        return !e_.dual_on() && !e_.o.think_temperatures.configured() && !e_.o.ja_anti_cn;
+    }
     std::pair<int, int> routed_experts() const override;
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
+    void request_drafter_begin() override;
+    void request_drafter_end() override;
+    void draft_keep_pick(int32_t pick, bool drafting) override {
+        if (!e_.dual_on()) return;
+        dual_pick_ = pick;
+        dual_draft_next_ = drafting;
+    }
+    bool keeps_inactive_draft_history() const override { return e_.dual_on(); }
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    bool semi_lossy_drafts() const override { return e_.df_on && !e_.dual_on(); }
+    bool scoped_semi_lossy_drafts() const override { return e_.df_on; }
+    void draft_keep_relaxed(int row, int32_t id) override {
+        if (e_.dual_on()) e_.solo_out[row] = id;
+    }
+    int32_t draft_target_argmax(int row) const override {
+        const int32_t* top = e_.ver.top_ids();
+        return top ? top[row * basalt::core::Verifier::kTopIds] : -1;
+    }
+    bool draft_control_token(int32_t id) const override { return id >= e_.o.relax_special_from; }
+    int stale_draft_rows() const override;
+    int confident_draft_rows() const override;
+    bool solo_only() const override { return e_.ver.solo_max_t() > basalt::kernels::kVerifySegMaxT; }
+    basalt::model::Result draft_stale(int32_t anchor, int64_t pos, int64_t grounded, int32_t* ids, float* conf,
+                                     int& n, bool chain) override;
+    basalt::model::Result draft_catchup(const basalt::model::PrefillRequest& r) override;
+    void draft_catchup_end() override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
                                       const int* n, int count) override;
@@ -130,6 +159,19 @@ private:
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
+    basalt::core::DraftCumAdapt dual_mtp_cum_{basalt::core::DraftCumTable::Mtp};
+    DualDrafter dual_;
+    int32_t dual_pick_ = -1;
+    bool dual_draft_next_ = false;
+    basalt::core::DraftCumAdapt& dual_cum() { return dual_.block() ? cum_ : dual_mtp_cum_; }
+    int dual_store() const { return e_.batch_spec ? b_ : e_.mtp.main_store(); }
+    bool dual_keep(const float* rows, const int32_t* picks, int keep, int64_t pos, std::string& err);
+    void dual_verified(int keep, int rows, bool own, const float* confidence, int64_t pos);
+    void stage_dual_context(const basalt::model::DecodeRequest& r);
+    void commit_dual_context(const int32_t* ids, int n, int64_t pos, bool react);
+    void reset_dual_context();
+    std::vector<int32_t> dual_input_;
+    int64_t dual_context_pos_ = 0;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -140,6 +182,7 @@ private:
     int64_t drawn_pos_ = -1;
     int32_t drawn_anchor_ = -1;
     int drawn_idx_ = -1;
+    bool catchup_owns_buffers_ = false;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

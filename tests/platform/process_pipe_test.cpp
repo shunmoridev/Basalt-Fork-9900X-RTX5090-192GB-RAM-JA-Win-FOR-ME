@@ -6,6 +6,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -104,6 +105,38 @@ int main(int argc, char** argv) {
         check(pipe_wait_readable(pc.out_fd, -1), "pipe_wait_readable(-1) waits until data arrives");
         delayed.join();
         check(read_line(pc.out_fd) == "PING", "delayed reply read after infinite wait");
+        {   // a stoppable read: it takes bytes as they come, and a stop with a wake ends it on a quiet pipe
+            std::atomic<bool> stop{false};
+            std::thread later([in_fd = pc.in_fd] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                (void) pipe_write_all(in_fd, "pong\n", 5);
+            });
+            char reply[16] = {};
+            int64_t n = 0, have = 0;
+            while (have < 5 && (n = pipe_read_stoppable(pc.out_fd, reply + have, sizeof reply - (size_t) have, stop)) > 0) have += n;
+            later.join();
+            check(have == 5 && std::string(reply, 5) == "PONG\n", "pipe_read_stoppable takes a delayed reply");
+            std::atomic<bool> done{false};
+            std::atomic<int64_t> r{0};
+            std::thread reader([&] {
+                char c;
+                r = pipe_read_stoppable(pc.out_fd, &c, 1, stop);
+                done = true;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const bool waited = !done.load();
+            stop = true;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!done.load() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+                pipe_read_wake(pc.out_fd);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            const bool ended = done.load();
+            if (ended) reader.join();
+            else reader.detach();
+            check(waited && ended && r.load() == -2, "pipe_read_stoppable waits on a quiet pipe, a stop and a wake end it");
+            check(pipe_write_all(pc.in_fd, "again\n", 6) && read_line(pc.out_fd) == "AGAIN", "the pipe reads on after a woken read");
+        }
         check(child_wait(pc.child, 0) == -1, "the child is still running while its input is open");
         close_fd(pc.in_fd);
         pc.in_fd = -1;

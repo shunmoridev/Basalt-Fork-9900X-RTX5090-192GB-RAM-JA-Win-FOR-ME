@@ -25,8 +25,7 @@ namespace basalt::kernels {
 inline constexpr int kVerifyMaxT = 256;
 /// The routed entries (rows x top-k) one window's device plan takes (resident_plan).
 inline constexpr int kResidentPlanEntries = 2048;
-/// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
-/// kernels with per-row registers and the GDN window kernels take this many.
+/// Rows of one batch window's segment, also the default solo window width.
 inline constexpr int kVerifySegMaxT = 8;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
@@ -40,10 +39,12 @@ inline constexpr int kVerifyHostMaxT = 64;
 /// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
 /// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
 inline constexpr int kVerifyDmMaxRows = 32;
+inline constexpr int kVerifySoloMaxT = 16;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
+static_assert(kVerifySoloMaxT <= kDecMaxT, "a solo window fits the GDN window kernels");
 /// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a whole draft window a slot, up to
 /// kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer than `spec` or 2.
 inline int verify_window_rows(int slots, int spec) {

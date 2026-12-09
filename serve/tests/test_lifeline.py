@@ -46,6 +46,8 @@ class Reap(unittest.TestCase):
 class Flags(unittest.TestCase):
     """What the Popen gets on each platform, without starting anything."""
 
+    kill_signal = getattr(signal, "SIGKILL", 9)
+
     def test_windows_gets_a_process_group_and_a_job(self):
         with mock.patch.object(lifeline, "WINDOWS", True), mock.patch.object(lifeline, "_contain") as contain, \
                 mock.patch.object(subprocess, "Popen") as popen:
@@ -72,19 +74,21 @@ class Flags(unittest.TestCase):
     def test_the_child_setup_makes_a_group_sets_the_death_signal_and_chains(self):
         calls = []
         then = mock.Mock()
-        with mock.patch.object(os, "setpgid", lambda *a: calls.append(("setpgid", a))), \
+        with mock.patch.object(os, "setpgid", lambda *a: calls.append(("setpgid", a)), create=True), \
+                mock.patch.object(signal, "SIGKILL", self.kill_signal, create=True), \
                 mock.patch.object(lifeline, "_prctl", lambda *a: calls.append(("prctl", a))), \
                 mock.patch.object(os, "getppid", return_value=77):
             lifeline._child_setup(77, then)()
         self.assertEqual(calls, [("setpgid", (0, 0)),
-                                 ("prctl", (lifeline.PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0))])
+                                 ("prctl", (lifeline.PR_SET_PDEATHSIG, int(self.kill_signal), 0, 0, 0))])
         then.assert_called_once_with()
 
     def test_a_parent_that_already_died_kills_the_child(self):
-        with mock.patch.object(os, "setpgid"), mock.patch.object(lifeline, "_prctl"), \
+        with mock.patch.object(os, "setpgid", create=True), mock.patch.object(lifeline, "_prctl"), \
+                mock.patch.object(signal, "SIGKILL", self.kill_signal, create=True), \
                 mock.patch.object(os, "getppid", return_value=1), mock.patch.object(os, "kill") as kill:
             lifeline._child_setup(77)()
-        kill.assert_called_once_with(os.getpid(), signal.SIGKILL)
+        kill.assert_called_once_with(os.getpid(), self.kill_signal)
 
     def test_the_job_object_is_a_no_op_off_windows(self):
         if os.name == "nt":

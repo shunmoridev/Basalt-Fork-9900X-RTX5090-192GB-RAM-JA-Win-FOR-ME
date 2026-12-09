@@ -8,6 +8,7 @@
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
 #include "basalt_version.h"
+#include "basalt/program/semi_lossy.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -146,6 +147,16 @@ public:
         return "quant=" + quant + " gpus=" + ids + " ";
     }
     int init_after_input() override {
+        if (o.semi_lossy_target > 0.0f && text_tokenizer_note.empty()) {
+            guard_flags_.resize((size_t) n_vocab);
+            for (int32_t id = 0; id < n_vocab; ++id) {
+                const auto bytes = scope_bytes(id);
+                guard_flags_[(size_t) id] = token_guard_flags(bytes);
+                if ((size_t) id >= text_tokenizer.vocab_size() || !text_tokenizer.is_special(id)) continue;
+                for (size_t tag = 0; tag < kCodeExcludedTags.size(); ++tag)
+                    if (bytes == kCodeExcludedTags[tag]) scope_tags_[tag] = id;
+            }
+        }
         if (!reserve_checkpoints()) return 1;
         for (auto& s : sessions_)
             if (const basalt::model::Result r = s->prepare(); !r.ok()) {
@@ -158,6 +169,10 @@ public:
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+        if (o.semi_lossy_target > 0.0f || (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0))
+            std::printf("INFO semi_lossy_target=%g semi_lossy_conf=%g semi_lossy_max_skip=%d semi_lossy_dflash2=%d\n",
+                        (double) o.semi_lossy_target, (double) o.semi_lossy_conf, o.semi_lossy_max_skip,
+                        semi_lossy_solo() ? 1 : 0);
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -166,14 +181,36 @@ public:
     void print_info() override {
         // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
         // the solo window), so no request moves between the solo session and a slot
-        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
+        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty() &&
+                                !semi_lossy_solo() && !sessions_[0]->solo_only();
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        if (o.prompt_prewarm && o.prompt_cache > 0 && o.batch <= 1) std::printf("INFO prompt_prewarm=1\n");
     }
+    bool semi_lossy_solo() const {
+        return o.batch <= 1 && ((o.semi_lossy_target > 0.0f && sessions_[0]->scoped_semi_lossy_drafts()) ||
+                               (o.semi_lossy_conf > 0.0f && o.semi_lossy_max_skip > 0 && sessions_[0]->semi_lossy_drafts()));
+    }
+    std::string_view scope_bytes(int32_t id) const {
+        return id >= 0 && (size_t) id < text_tokenizer.vocab_size() ? std::string_view(text_tokenizer.token_bytes(id)) : std::string_view{};
+    }
+    std::string_view scope_text(int32_t id) const {
+        for (size_t i = 0; i < scope_tags_.size(); ++i)
+            if (id >= 0 && id == scope_tags_[i]) return kCodeExcludedTags[i];
+        return scope_bytes(id);
+    }
+    bool marked_scope_controls() const { return std::find(scope_tags_.begin(), scope_tags_.end(), -1) == scope_tags_.end(); }
+    bool scope_control(int32_t id) const {
+        return id >= 0 && std::find(scope_tags_.begin(), scope_tags_.end(), id) != scope_tags_.end();
+    }
+    uint8_t scope_flags(int32_t id) const {
+        return id >= 0 && (size_t) id < guard_flags_.size() ? guard_flags_[(size_t) id] : kNonAscii;
+    }
+    bool scoped_semi_lossy_ready() const { return !guard_flags_.empty(); }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
@@ -693,7 +730,7 @@ public:
     }
     // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
     // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
-    bool park_current(size_t held, int64_t kept) override {
+    bool park_current(size_t held, int64_t kept, const std::function<bool(const ConvCheckpoint&)>& stays) override {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if (!live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
@@ -797,13 +834,26 @@ public:
             to_disk = true;
         if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
+        if (!capture(image, live, live_imgs, {}, cvec_cached, err, nullptr, true)) {
             if (!state_refused) return false;
             // not a failure of the request: the conversation is read again if it comes back
             note_state_refused("parking a conversation", err);
             err.clear();
             return true;
         }
+        // the checkpoints in their order: a copy of each the session keeps, and the others themselves (a copy of a
+        // checkpoint's running state is tens of MB of host memcpy on the request's path)
+        image.checkpoints.reserve(checks.size());
+        std::vector<ConvCheckpoint> kept_checks;
+        for (ConvCheckpoint& c : checks) {
+            if (!stays || stays(c)) {
+                image.checkpoints.push_back(c);
+                kept_checks.push_back(std::move(c));
+            } else {
+                image.checkpoints.push_back(std::move(c));
+            }
+        }
+        checks = std::move(kept_checks);
         if (to_disk) {
             (void) disk.put(std::move(image), disk_queue_cap());
         } else {
@@ -1304,6 +1354,8 @@ private:
     }
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
+    std::vector<uint8_t> guard_flags_;
+    std::array<int32_t, kCodeExcludedTags.size()> scope_tags_ = {-1, -1, -1, -1};
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
@@ -1335,12 +1387,25 @@ public:
     void decode_state_begin() {
         draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
-        hybrid_drafts_ = false;
+        hybrid_suffix_start_ = 0;
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
         if (rt_.sfx && (!in_slot || solo_req))
             rt_.sfx->sync(ids32.data(), ids32.size());
+        if (rt_.lookup_on() && runtime_.o.think_shadow_suffix && req_temperature == 0.0f && ppl == nullptr) {
+            const int32_t open = runtime_.o.think_temperatures.open;
+            const int32_t close = runtime_.o.think_temperatures.close;
+            const size_t prompt = ids32.size() - size_t(reply_drawn());
+            bool thinking = false;
+            for (size_t i = prompt; i > 0; --i) {
+                const int32_t id = ids32[i - 1];
+                if (id == open) thinking = true;
+                if (thinking || id == close || id == runtime_.o.turn_token) break;
+            }
+            shadow_.emplace(open, close, thinking);
+            for (size_t i = prompt; i < ids32.size(); ++i) shadow_->emit(ids32[i]);
+        }
     }
     void decode_stats_begin() {
         if (basalt::core::DecodeHostTiming::current != nullptr)
@@ -1356,6 +1421,8 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
+        if (chain_drafts_ > 0)
+            return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         if (n_draft_ > 0 && conf_[0] > 1.5f)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         const int T = rt_.policy->window(conf_.data(), n_draft_);
@@ -1373,8 +1440,12 @@ public:
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
-        const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+        int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
+        auto origin = basalt::spec::SuffixOrigin::none;
+        if (req_temperature == 0.0f && (rt_.workspace_suffix || shadow_))
+            origin = basalt::spec::offer_suffix(rt_.workspace_suffix.get(), shadow_ ? &*shadow_ : nullptr,
+                                               rt_.sfx->history(), most - 1, sbuf_.data(), k, sfx_match);
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
@@ -1383,6 +1454,8 @@ public:
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
+            suffix_hits_.workspace += origin == basalt::spec::SuffixOrigin::workspace;
+            suffix_hits_.shadow += origin == basalt::spec::SuffixOrigin::shadow;
         }
     }
     void fill_drafts(int T, bool from_sfx) {
@@ -1448,7 +1521,16 @@ public:
         req_sp.counter = draws_;
         tree_acc_ = -1;
         if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+        const bool score_timing = ppl != nullptr && draft_log_ != nullptr;
+        const auto start = score_timing ? Clock::now() : Clock::time_point{};
         const basalt::model::Result r = rt_.session().decode_window(d);
+        if (r.ok() && score_timing) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            int exact = 0;
+            for (int t = 0; t < T; ++t) exact += outv[(size_t) t] == ppl->token(p + t + 1);
+            std::fprintf(draft_log_, "V %d %d %.6f\n", T, exact, ms);
+        }
+        if (r.ok() && T > 8) ++wide_windows_gt8;
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
         refused_ = r.status == basalt::model::Status::Refused;
@@ -1467,6 +1549,182 @@ public:
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
     }
+    bool relax_drafts(int T, int& accepted) {
+        if (req_semi_lossy_target <= 0.0f || tree_acc_ >= 0 || !own_drafts_ || grammar_mutated_) return true;
+        const bool tools = req_semi_lossy_scope == SemiLossyScope::CodeTools;
+        int end = (int) std::min<int64_t>(T - 1, max_new - produced_n);
+        // A neural window can also carry a suffix continuation. Only its neural rows may be relaxed.
+        if (tools && hybrid_suffix_start_ > 0) end = std::min(end, hybrid_suffix_start_);
+        if (accepted >= end) return true;
+        const auto reply_tail = std::span<const int32_t>(consumed).last(
+            std::min(consumed.size(), (size_t) produced_n));
+        if (semi_lossy_loop_detected(reply_tail)) {
+            ++semi_lossy_stats.loop_blocked;
+            return true;
+        }
+        int stop = accepted;
+        int* blocked = nullptr;
+        if (code_scope_) {
+            CodeScopeTracker trial = *code_scope_;
+            const auto text = [this](int32_t id) { return scope_token(id); };
+            if (!trial.advance_verified_prefix({outv.data(), (size_t) accepted}, runtime_.o.eos_ids, text)) return true;
+            int last_mismatch = accepted - 1;
+            for (; stop < end; ++stop) {
+                const int32_t target = outv[(size_t) stop], draft = window[(size_t) stop + 1];
+                const bool mismatch = target != draft;
+                if (!trial.in_code()) {
+                    if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
+                    break;
+                }
+                if (!draft_token_safe(target) || !draft_token_safe(draft)) {
+                    if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
+                    break;
+                }
+                if (mismatch) {
+                    uint8_t target_flags = rt_.scope_flags(target);
+                    if (req_semi_lossy_scope == SemiLossyScope::CodeSafe && !req_sp.greedy && req_sp.temperature > 0.0f) {
+                        // The draw and the argmax can differ. A wide sampler has no retained host argmax.
+                        target_flags |= rt_.scope_flags(rt_.session().draft_target_argmax(stop));
+                    }
+                    if (scoped_guard_blocks(req_semi_lossy_scope, target_flags, rt_.scope_flags(draft))) {
+                        blocked = &semi_lossy_stats.guard_blocked;
+                        break;
+                    }
+                    auto target_trial = trial;
+                    if (!target_trial.consume(text(target))) {
+                        blocked = &semi_lossy_stats.scope_blocked;
+                        break;
+                    }
+                }
+                if (!trial.consume(text(draft))) {
+                    if (mismatch) blocked = &semi_lossy_stats.scope_blocked;
+                    break;
+                }
+                if (mismatch) last_mismatch = stop;
+            }
+            stop = last_mismatch + 1;
+        } else {
+            if (!draft_token_safe(window[0])) return true;
+            for (int i = 0; i < accepted; ++i)
+                if (!draft_token_safe(outv[(size_t) i])) return true;
+            while (stop < end && draft_token_safe(window[(size_t) stop + 1]) && draft_token_safe(outv[(size_t) stop])) ++stop;
+        }
+        if (stop == accepted) {
+            if (blocked) ++*blocked;
+            return true;
+        }
+        constexpr int stride = basalt::kernels::kLogprobStride;
+        const int start = accepted;
+        semi_lossy_lp_.resize((size_t) (stop - start) * stride);
+        const auto t0 = Clock::now();
+        const auto res = rt_.session().row_logprobs(start, stop - start, window.data() + start + 1, 1, semi_lossy_lp_.data());
+        semi_lossy_stats.target_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!res.ok()) { runtime_.err = res.message; return false; }
+        for (; accepted < stop; ++accepted) {
+            const size_t i = (size_t) accepted;
+            if (outv[i] == window[i + 1]) continue;
+            const float* lp = semi_lossy_lp_.data() + (size_t) (accepted - start) * stride;
+            if (!semi_lossy_ratio(lp[0], lp[3], target_log_ratio_)) return true;
+            if (tools) pending_relaxations_.push_back({accepted, outv[i]});
+            else note_relaxation(accepted, outv[i], window[i + 1]);
+            outv[i] = window[i + 1];
+        }
+        while (accepted < T - 1 && window[(size_t) accepted + 1] == outv[(size_t) accepted]) ++accepted;
+        if (blocked) ++*blocked;
+        return true;
+    }
+    void finish_relaxation(int emit_a) {
+        // Grammar can redraw an earlier pick and discard the rest of the window. Count and retain final picks only.
+        for (const auto& pick : pending_relaxations_) {
+            const auto draft = window[(size_t) pick.row + 1];
+            if (pick.row <= emit_a && outv[(size_t) pick.row] == draft) note_relaxation(pick.row, pick.target, draft);
+        }
+        pending_relaxations_.clear();
+    }
+    bool skip_drafts() {
+        if (skip_limit_ == 0 || hybrid_suffix_start_ > 0 || n_draft_ == 0) return true;
+        auto& session = rt_.session();
+        const int rows = session.stale_draft_rows();
+        if (rows == 0 || rows != n_draft_ || !draft_token_safe(x)) return true;
+        const auto safe = [this](int32_t id) { return draft_token_safe(id); };
+        const int64_t available = std::min<int64_t>(max_new - produced_n - 1, runtime_.o.max_context - p - 1);
+        const auto confident_rows = [&](int n_skipped) {
+            const int offered = (int) std::min<int64_t>(n_draft_, available - n_skipped);
+            if (offered <= 0) return 0;
+            const int good = semi_lossy_prefix({drafts_.data(), (size_t) offered}, {conf_.data(), (size_t) offered},
+                                               req_semi_lossy_conf, safe);
+            return req_semi_lossy_prefix || good == offered ? good : 0;
+        };
+        int take = confident_rows(0);
+        if (take == 0) return true;
+        if (before_window((int) std::min<int64_t>(available + 1, (int64_t) (skip_limit_ + 1) * rows + 1), p) != 0) {
+            if (!kv_stop.empty()) {
+                kv_stop.clear();
+                return true;
+            }
+            return false;
+        }
+        const auto round0 = Clock::now();
+        const size_t base = consumed.size();
+        int32_t anchor = x;
+        int blocks = 0;
+        int skipped = 0;
+        consumed.push_back(anchor);
+        do {
+            consumed.insert(consumed.end(), drafts_.begin(), drafts_.begin() + take);
+            anchor = consumed.back();
+            ++blocks;
+            skipped += take;
+            if (runtime_.halted()) {
+                consumed.resize(base);
+                return true;
+            }
+            const auto t0 = Clock::now();
+            const auto res = session.draft_stale(anchor, p + skipped, p, drafts_.data(), conf_.data(), n_draft_);
+            semi_lossy_stats.draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (!res.ok()) {
+                consumed.resize(base);
+                runtime_.err = res.message;
+                return false;
+            }
+        } while (blocks < skip_limit_ && (take = confident_rows(skipped)) > 0);
+        basalt::model::PrefillRequest read;
+        read.tokens = consumed.data() + base;
+        read.pos = p;
+        read.n_tokens = read.total_tokens = skipped;
+        const auto t0 = Clock::now();
+        const auto res = session.draft_catchup(read);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!res.ok()) {
+            consumed.resize(base);
+            runtime_.err = res.message;
+            return false;
+        }
+        ++semi_lossy_stats.catchups;
+        semi_lossy_stats.catchup_ms += ms;
+        basalt::log::info("basalt semi-lossy", "catchup_rows=%d catchup_ms=%.3f catchup_at=%lld",
+                          read.n_tokens, ms, (long long) produced_n);
+        semi_lossy_stats.skipped_blocks += blocks;
+        semi_lossy_stats.skipped_tokens += read.n_tokens;
+        draft_offered += read.n_tokens;
+        draft_accepted += read.n_tokens;
+        for (size_t i = base + 1; i < consumed.size(); ++i) {
+            const int32_t tok = consumed[i];
+            std::printf("T %d\n", (int) tok);
+            on_token(tok);
+            basalt::core::progress_beat();
+        }
+        std::fflush(stdout);
+        consumed.pop_back();
+        produced_n += read.n_tokens;
+        draws_ += (uint64_t) read.n_tokens;
+        p += read.n_tokens;
+        x = anchor;
+        runtime_.decode_tokens += read.n_tokens;
+        runtime_.decode_busy_s += std::chrono::duration<double>(Clock::now() - round0).count();
+        runtime_.stats_window(slot_b, read.n_tokens, read.n_tokens, read.n_tokens);
+        return true;
+    }
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e) {
@@ -1483,6 +1741,7 @@ public:
         return true;
     }
     void note_draft_probs(bool from_sfx, int n_neural) {
+        chain_rows_verified_ = !from_sfx && chain_drafts_ > 0 ? std::min(n_neural, kChainBlock + chain_drafts_) : 0;
         if (from_sfx || n_neural <= 0) window_conf_.clear();
         else window_conf_.assign(conf_.begin(), conf_.begin() + std::min(n_neural, n_draft_));
     }
@@ -1490,6 +1749,13 @@ public:
     // each row's pick is the draw of its own index, whatever the width of the window
     bool commit(int keep, std::string& e, int phase) {
         if (phase != 2) return true;
+        if (chain_rows_verified_ > 0) {
+            const int accepted = std::min(keep - 1, chain_rows_verified_);
+            df2_chain_stats.b1_rows += std::min(chain_rows_verified_, kChainBlock);
+            df2_chain_stats.b2_rows += std::max(0, chain_rows_verified_ - kChainBlock);
+            df2_chain_stats.b1_acc += std::min(accepted, kChainBlock);
+            df2_chain_stats.b2_acc += std::max(0, accepted - kChainBlock);
+        }
         draws_ += (uint64_t) keep;
         basalt::model::ModelSession* s = &rt_.session();
         const basalt::model::Result r = s->decode_kept(&s, &keep, 1);
@@ -1498,16 +1764,21 @@ public:
     }
     void on_token(int32_t tok) {
         if (rt_.sfx) rt_.sfx->append(tok);
+        if (shadow_) shadow_->emit(tok);
+    }
+    void on_semi_lossy_token(int32_t tok) {
+        if (code_scope_) code_scope_->consume(scope_token(tok));
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
     bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
-        hybrid_drafts_ = false;
+        hybrid_suffix_start_ = 0;
+        chain_drafts_ = 0;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && ppl == nullptr && a >= e0) {
+        if (rt_.sfx && ppl == nullptr && a >= e0 && !rt_.session().keeps_inactive_draft_history()) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
@@ -1547,15 +1818,32 @@ public:
                 if (ext > 0 && tail_match >= 6) {
                     const float q = (float) rt_.policy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
+                    hybrid_suffix_start_ = n_draft_;
                     n_draft_ += ext;
-                    hybrid_drafts_ = true;
                 }
+            }
+        }
+        if (req_dflash2_chain_conf > 0.0f && n_draft_ == kChainBlock &&
+            max_window() >= 2 * kChainBlock + 1 && skip_limit_ == 0) {
+            auto& session = rt_.session();
+            const int64_t pos = p + a + 1;
+            if (session.confident_draft_rows() == kChainBlock && pos + 2 * kChainBlock < runtime_.o.max_context &&
+                semi_lossy_prefix({drafts_.data(), kChainBlock}, {conf_.data(), kChainBlock}, req_dflash2_chain_conf,
+                                  [this](int32_t id) { return draft_token_safe(id); }) == kChainBlock) {
+                const auto r = session.draft_stale(drafts_[kChainBlock - 1], pos + kChainBlock, pos,
+                                                   drafts_.data() + kChainBlock, conf_.data() + kChainBlock, chain_drafts_, true);
+                if (!r.ok()) {
+                    runtime_.err = r.message;
+                    return false;
+                }
+                if (chain_drafts_ > 0) ++df2_chain_stats.offered;
+                n_draft_ += chain_drafts_;
             }
         }
         return true;
     }
     bool draft_fatal() const { return false; }
-    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2) {
+    void window_timing(int T, int a, bool from_sfx, bool from_grammar, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2) {
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
         if (basalt::core::DecodeHostTiming::current != nullptr) {
             timing_rows_ += T;
@@ -1564,9 +1852,10 @@ public:
             timing_commit_draft_emit_ += msd(tw1, Clock::now());
         }
         if (draft_log_ == nullptr) return;
-        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
+        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx || from_grammar ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
+        if (from_sfx) std::fprintf(draft_log_, "S %d %d %d\n", T, a, from_grammar ? 1 : 0);
     }
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
@@ -1589,19 +1878,78 @@ public:
     }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() {
+        if (ppl != nullptr && draft_log_ != nullptr) std::fflush(draft_log_);
+    }
 
 private:
+    CodeScopeTracker::Token scope_token(int32_t id) const {
+        return {rt_.scope_text(id), req_semi_lossy_scope == SemiLossyScope::CodeTools && rt_.scope_control(id)};
+    }
+    void note_relaxation(int row, int32_t target, int32_t draft) {
+        if (code_scope_) {
+            rt_.session().draft_keep_relaxed(row, draft);
+            if (draft_log_ != nullptr)
+                std::fprintf(draft_log_, "L %lld %d %d\n", (long long) (produced_n + row), target, draft);
+        }
+        ++semi_lossy_stats.relaxed;
+    }
+
+    bool draft_token_safe(int32_t id) const {
+        return semi_lossy_token(id, runtime_.token_bytes(id).empty() || rt_.session().draft_control_token(id),
+                                runtime_.o.eos_ids);
+    }
+    float target_log_ratio_ = 0.0f;
+    int skip_limit_ = 0;
+    std::vector<float> semi_lossy_lp_;
+    std::optional<CodeScopeTracker> code_scope_;
+    struct RelaxedPick { int row; int32_t target; };
+    std::vector<RelaxedPick> pending_relaxations_;
+
     Flow prepare_image() override;
     Flow admit_room() override;
     Flow decode() override {
         using Host = basalt::core::DecodeHostTiming;
         const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
-        const Flow flow = decode_loop(*this);
+        const Flow flow = decode_scoped();
         rt_.finish_park_prefault(true);
         return flow;
     }
     Flow complete_begin() override;
+    Flow decode_scoped() {
+        if (req_semi_lossy_target <= 0.0f && req_semi_lossy_conf <= 0.0f) return decode_loop<false>(*this);
+        const bool scoped = req_semi_lossy_scope != SemiLossyScope::All;
+        const bool skip = !scoped && req_semi_lossy_conf > 0.0f && req_semi_lossy_max_skip > 0 && req_sp.greedy && hist_n == 0 &&
+                          rt_.session().semi_lossy_drafts();
+        const bool target = req_semi_lossy_target > 0.0f &&
+                            (scoped ? rt_.scoped_semi_lossy_ready() && rt_.session().scoped_semi_lossy_drafts()
+                                    : rt_.session().semi_lossy_drafts());
+        if ((target || skip) && rt_.semi_lossy_solo() &&
+            ppl == nullptr && req_score < 0 && req_logprobs < 0 && !geni && logit_bias().empty() &&
+            (gguard == nullptr || !gguard->on() || req_semi_lossy_scope == SemiLossyScope::CodeTools) &&
+            !phase_temperature.active()) {
+            semi_lossy_stats.enabled = true;
+            target_log_ratio_ = target ? std::log(req_semi_lossy_target) : 0.0f;
+            skip_limit_ = skip ? req_semi_lossy_max_skip : 0;
+            if (scoped) {
+                code_scope_.emplace(req_semi_lossy_scope, rt_.marked_scope_controls());
+                const size_t prompt = ids32.size() - (size_t) reply_drawn();
+                size_t tail = prompt;
+                while (tail && ids32[tail - 1] != runtime_.o.turn_token &&
+                       std::find(runtime_.o.eos_ids.begin(), runtime_.o.eos_ids.end(), ids32[tail - 1]) == runtime_.o.eos_ids.end()) --tail;
+                for (size_t i = tail; i < prompt; ++i) {
+                    const auto tok = scope_token(ids32[i]);
+                    code_scope_->prompt(tok.bytes, tok.control);
+                }
+                for (size_t i = prompt; i < ids32.size(); ++i) on_semi_lossy_token(ids32[i]);
+            }
+            const Flow flow = decode_loop<true>(*this);
+            if (code_scope_ && draft_log_ != nullptr) std::fflush(draft_log_);
+            if (skip) rt_.session().draft_catchup_end();
+            return flow;
+        }
+        return decode_loop<false>(*this);
+    }
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
         runtime_.park_keep = slot_source;
@@ -1624,7 +1972,9 @@ private:
     }
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
-        const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
+        rt_.session().request_drafter_begin();
+        const auto& bias = logit_bias();
+        const basalt::model::Result r = rt_.session().set_logit_bias(bias.empty() ? nullptr : bias.data());
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
@@ -1644,6 +1994,8 @@ private:
                                                                    (size_t) runtime_.o.max_context + 4096);
         const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
         sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+        sl.shadow = std::move(shadow_);
+        sl.suffix_hits = suffix_hits_;
     }
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
     Flow restore_image() override {
@@ -1680,6 +2032,8 @@ private:
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
+    void draft_keep_pick(int32_t pick, bool drafting) override { rt_.session().draft_keep_pick(pick, drafting); }
+    void request_drafter_end() override { rt_.session().request_drafter_end(); }
     Flow prompt_end() override {
         rt_.session().admissions_follow(runtime_.admit_hold);
         rt_.session().end_prompt();
@@ -1696,7 +2050,12 @@ private:
         dc.file_blobs = c.files - counts0_.files;
         return dc;
     }
-    void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
+    void report_request(const DoneCounts& dc) override {
+        report_expert_counts(dc);
+        if (rt_.workspace_suffix || shadow_)
+            basalt::log::info("basalt suffix", "workspace_hits=%d shadow_hits=%d",
+                              suffix_hits_.workspace, suffix_hits_.shadow);
+    }
 
     void progress_line(const char* tag, int64_t at_pos) {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
@@ -1713,10 +2072,14 @@ private:
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
-    bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    int hybrid_suffix_start_ = 0;   // the number of neural drafts when a suffix continuation follows them
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
+    std::optional<basalt::spec::ThinkShadow> shadow_;
+    basalt::spec::SuffixHits suffix_hits_;
     int n_draft_ = 0;
+    static constexpr int kChainBlock = 7;
+    int chain_drafts_ = 0, chain_rows_verified_ = 0;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     basalt::model::Result round_;   // the round TierStep ran before the window

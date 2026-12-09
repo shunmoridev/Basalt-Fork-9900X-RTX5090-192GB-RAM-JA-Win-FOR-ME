@@ -63,5 +63,11 @@ bool MtpDrafter::catch_up(int id, const float* R_rows, const int32_t* next_token
     return prefill_cur(R_rows, next_tokens, n, cell0, err);
 }
 
+void MtpDrafter::trim_deferred(int id, int64_t cell0) {
+    if (id < 0 || (size_t) id >= pend_tok_.size()) return;
+    auto& tokens = pend_tok_[(size_t) id];
+    const int64_t keep = std::max<int64_t>(0, cell0 - pend_cell0_[(size_t) id]);
+    if (keep < (int64_t) tokens.size()) tokens.resize((size_t) keep);
+}
 
 }

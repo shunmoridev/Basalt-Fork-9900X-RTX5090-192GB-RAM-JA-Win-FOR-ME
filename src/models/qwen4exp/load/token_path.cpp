@@ -118,6 +118,8 @@ int token_path(Context& context) {
 
     // ---- the graphs
     basalt::core::SessionGraphs gr;
+    // The serving verifier keeps its graph and expert tiers when only the MTP drafter runs directly.
+    const bool direct_tokens = o.no_capture && !(o.serve && *context.mtp_on);
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
     //
     // The CPU expert pool is wired into `session_loop` - the host loop around the captured graphs - and
@@ -127,7 +129,7 @@ int token_path(Context& context) {
     // routed experts is not a slow measurement of this model, it is a measurement of a different model.
     //
     // Refusing is the fix.  `--no-pool` is the explicit way to say "I want the GPU-only floor".
-    if (o.no_capture && !o.no_pool) {
+    if (direct_tokens && !o.no_pool) {
         basalt::log::error("basalt generate", "--no-capture runs `session_token`, which has NO CPU expert pool hook, so "
                      "the routed experts would silently contribute nothing. Pass --no-pool as well if the "
                      "GPU-only floor is what you want.");
@@ -234,7 +236,7 @@ int token_path(Context& context) {
     int32_t* d_hit_count = nullptr;
     basalt::core::TokenHits thits;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
-    if (graph_hits && !o.no_capture) {
+    if (graph_hits && !direct_tokens) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)

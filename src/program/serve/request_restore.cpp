@@ -340,8 +340,14 @@ Flow Request::restore() {
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
+    // a checkpoint this request drops below (past `resume` or off this prompt's path; all of them when another
+    // conversation comes in) goes to the parked copy instead of being copied there
+    const auto stays = [&](const ConvCheckpoint& c) {
+        return !incoming && (int64_t) c.ids.size() <= resume && starts_with(c.ids, c.imgs);
+    };
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume,
+                               slot_source >= 0 ? std::function<bool(const ConvCheckpoint&)>() : stays)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }

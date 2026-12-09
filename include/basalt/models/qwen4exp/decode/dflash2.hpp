@@ -58,6 +58,7 @@ struct Dflash2Config {
 
 class Dflash2Drafter {
 public:
+    void set_standing_bias(const float* device_bias) { standing_bias_ = device_bias; }
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
@@ -67,7 +68,7 @@ public:
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
     /// int8 head of `head_bytes`); the other sessions' ring sets come on their first use (`rings_for`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
-                               uint64_t section_bytes, uint64_t head_bytes);
+                               uint64_t section_bytes, uint64_t head_bytes, bool deferred_taps = false);
     /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
     /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none;
     /// `window_rows`: the most rows a verify window writes to lane 0's taps.
@@ -114,6 +115,12 @@ public:
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
     /// knows how many it keeps.
     bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Keep raw taps for a session currently drafting with MTP. Project them together before DFlash2 next reads them.
+    bool enable_deferred_taps(std::string& err);
+    bool defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    void reset_taps(int sess, int64_t pos);
+    void trim_taps(int sess, int64_t pos);
+    bool flush_taps(int sess, cudaStream_t s, std::string& err, int lane = 0);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -130,6 +137,7 @@ public:
     const int32_t* batch_ids_dev(int i) const { return ids_ + (size_t) i * (size_t) drafts(); }
     const int32_t* batch_q_ids_dev(int i) const { return q_ids_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     const float* batch_q_p_dev(int i) const { return q_p_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
+    bool draft_stale(int sess, int32_t anchor, int64_t pos, int64_t grounded, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
@@ -150,6 +158,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    const float* standing_bias_ = nullptr;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
@@ -161,6 +170,17 @@ private:
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
+    static constexpr int kDeferredTaps = 64;
+    struct DeferredTaps {
+        float* rows = nullptr;
+        int64_t start = 0;
+        int n = 0;
+        int64_t first_committed = 0, end_committed = 0;
+    };
+    std::vector<DeferredTaps> deferred_taps_;
+    void note_committed(int sess, int64_t pos, int n);
+    int64_t first_context(int sess, int64_t pos) const;
+    bool commit_taps(int lane, int sess, const float* taps, int n, int64_t pos, cudaStream_t s, std::string& err);
     // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s,
@@ -185,6 +205,7 @@ private:
                             std::string& err);
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
+    bool draft_at(int sess, int32_t anchor, int64_t pos, int64_t ring_pos, cudaStream_t s, std::string& err, const kernels::CandidateDraw* draw_in = nullptr);
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
     const NativeHead* head_ = nullptr;

@@ -12,7 +12,7 @@
 
 namespace basalt::program::serve {
 
-template <class B>
+template <bool SemiLossy, class B>
 Flow Request::decode_loop(B& b) {
     using Host = basalt::core::DecodeHostTiming;
     constexpr bool kSpec = B::kSpeculates;
@@ -47,6 +47,17 @@ Flow Request::decode_loop(B& b) {
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        if (phase_temperature.active() && ppl == nullptr) {
+            req_sp.temperature = phase_temperature.temperature();
+            req_sp.greedy = req_sp.temperature == 0.0f;
+        }
+        if constexpr (SemiLossy) {
+            if (!first_window && !b.skip_drafts()) {
+                std::printf("ERR %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+            if (runtime_.halted()) { finish = "cancel"; break; }
+        }
         Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
@@ -123,6 +134,8 @@ Flow Request::decode_loop(B& b) {
             if (have_parts) b.window_parts(wp1);   // while the window is still owned: the parts are this thread's own
         }
         const bool paired = TB > 0;
+        if constexpr (SemiLossy)
+            semi_lossy_stats.verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
         if (!ran || b.window_failed()) {
@@ -136,12 +149,23 @@ Flow Request::decode_loop(B& b) {
             if constexpr (kSpec) b.relax_note_forced(a);
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
+            if constexpr (SemiLossy) {
+                if (!first_window && !b.relax_drafts(T, a)) {
+                    std::printf("ERR %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+            }
         }
+        const auto cap_phase = [&] {
+            if (phase_temperature.active() && ppl == nullptr)
+                a = e0 + phase_temperature.prefix(outv.data() + e0, a - e0 + 1) - 1;
+        };
+        cap_phase();
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
             const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
             if (!script_guard.check_window(
-                    runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, req_bias,
+                    runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, logit_bias(),
                     [&](int miss, const std::vector<float>& bias, int32_t& t) {
                         return b.resample_row(miss, p, nullptr, 0, bias.data(), t, runtime_.err);
                     })) {
@@ -152,14 +176,15 @@ Flow Request::decode_loop(B& b) {
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
             std::shared_ptr<const std::vector<float>> g_sb;
             std::vector<float> g_user_bias;
-            const std::vector<float>* g_bias_ptr = &req_bias;
+            const auto& active_bias = logit_bias();
+            const std::vector<float>* g_bias_ptr = &active_bias;
             const bool script_bias_on = script_guard.on && runtime_.script_vocab;
             if (script_bias_on) {
-                if (req_bias.empty()) {
+                if (active_bias.empty()) {
                     g_sb = runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
                     g_bias_ptr = g_sb.get();
                 } else {
-                    runtime_.script_vocab->combined_bias(req_bias, script_guard.banned_mask, script_guard.hard_ban,
+                    runtime_.script_vocab->combined_bias(active_bias, script_guard.banned_mask, script_guard.hard_ban,
                                                          g_user_bias);
                     g_bias_ptr = &g_user_bias;
                 }
@@ -205,14 +230,17 @@ Flow Request::decode_loop(B& b) {
                 ++grammar_resamples;
                 const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
                 if (!cont_ok || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
+                    phase_temperature.prefix(outv.data() + e0, miss - e0 + 2) == miss - e0 + 1 ||
                     produced_n + cur_rr.emit >= max_new)
                     break;
                 a = miss + 1;
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                cap_phase();
                 emit_a = a;
                 scan_from = miss + 1;
             }
         }
+        if constexpr (SemiLossy) b.finish_relaxation(emit_a);
         if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit
             constexpr int S = basalt::kernels::kLogprobStride;
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);
@@ -252,10 +280,13 @@ Flow Request::decode_loop(B& b) {
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
+        if (rr.emit > 0 && ppl == nullptr) draft_keep_pick(outv[(size_t) (e0 + rr.emit - 1)], will_draft);
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        if (phase_temperature.active() && ppl == nullptr)
+            for (int i = e0; i < e0 + rr.emit; ++i) phase_temperature.commit(outv[(size_t) i]);
         Host::mark(Host::kCommit);
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
         draft_offered += T - 1 - e0;
@@ -278,6 +309,7 @@ Flow Request::decode_loop(B& b) {
                 basalt::core::progress_beat();
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);
+                if constexpr (SemiLossy) b.on_semi_lossy_token(outv[(size_t) i]);
                 eos = ppl == nullptr &&
                       std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
             }
@@ -291,10 +323,12 @@ Flow Request::decode_loop(B& b) {
         bool drafted = true;
         if constexpr (kSpec) {
             drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, will_draft, after_launch);
+            if constexpr (SemiLossy)
+                semi_lossy_stats.draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw2).count();
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
-        b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
+        b.window_timing(T, a, from_sfx, from_grammar, round0, tw0, tw1, tw2);
         // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
         rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping
         rec.site = "decode_window";

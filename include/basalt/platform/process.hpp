@@ -10,6 +10,8 @@
 // nothing there today, so a wrapper would be new behaviour rather than the same behaviour spelled portably.
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -56,6 +58,15 @@ int64_t pipe_read(int fd, void* dst, size_t n);
 /// Whether `pipe_read` on the descriptor would return at once (bytes, the end of the stream or an error), waiting at
 /// most `timeout_ms`. A descriptor that cannot be waited on counts as ready.
 bool pipe_wait_readable(int fd, int timeout_ms);
+
+/// Reads up to `n` bytes from a pipe descriptor as `pipe_read` does, returning as soon as bytes are there, and -2 once
+/// `stop` is set and the read was woken by `pipe_read_wake` (Linux: within 100 ms of `stop`). For a reader thread that
+/// waits for input as long as it takes and can still be ended.
+int64_t pipe_read_stoppable(int fd, void* dst, size_t n, const std::atomic<bool>& stop);
+
+/// Wakes a `pipe_read_stoppable` that another thread waits in on `fd`. A read that begins after the call is not woken:
+/// set `stop` first, then call this until the reader has ended.
+void pipe_read_wake(int fd);
 
 /// Waits for the child to end. `timeout_ms` of 0 only asks whether it already has, -1 waits as long as it takes.
 /// Returns the child's exit code, or -1 when it is still running at the timeout. A child stopped by a signal

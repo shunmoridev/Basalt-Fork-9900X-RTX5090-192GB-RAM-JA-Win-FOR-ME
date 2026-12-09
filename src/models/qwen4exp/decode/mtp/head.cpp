@@ -37,6 +37,7 @@ static uint64_t q4_row_bytes(int64_t n_in) { return (uint64_t) (n_in / 32) * 18;
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    if (!q4_head_path_.empty() && q4_ == nullptr) bytes += FileRange(q4_head_path_, 0, 0).size();
     const bool q4 = head_type == GGML_Q8_0 && q4_mode() > 0;
     if (q4 && q4_mode() == 2) return q4_ ? bytes : bytes + (uint64_t) n_vocab * q4_row_bytes(g_->n_embd);
     if (q4 && q4_mode() == 3 && basalt::kernels::q80_screen_supported((int) g_->n_embd))
@@ -112,6 +113,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
+    if (!q4_head_path_.empty() && (head->i8() == nullptr || q4_mode() > 0 || g_->n_embd <= 0 || g_->n_embd % 32 != 0)) {
+        err = "mtp: --mtp-q4-head requires a W8A8 target head and cannot be combined with --exp mtp_q4head";
+        return false;
+    }
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
@@ -159,6 +164,25 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             int64_t n_base = n_raw;
             for (int64_t i = 1; i < n_raw; ++i)
                 if (ids[i] < ids[i - 1]) { n_base = i; break; }
+            if (!q4_head_path_.empty()) {
+                const FileRange q4_file(q4_head_path_, 0, 0);
+                const uint64_t bytes = (uint64_t) n_base * q4_row_bytes(g_->n_embd);
+                if (q4_file.size() != bytes) {
+                    err = "mtp: --mtp-q4-head must contain exactly " + std::to_string(bytes) +
+                          " bytes for the base draft vocabulary";
+                    return false;
+                }
+                std::vector<uint8_t> q4_rows;
+                if (!read_file(q4_file, q4_rows) || q4_rows.size() != bytes ||
+                    cudaMalloc((void**) &q4_, (size_t) bytes) != cudaSuccess ||
+                    basalt::core::device_copy(q4_, q4_rows.data(), (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: could not load --mtp-q4-head " + q4_head_path_;
+                    return false;
+                }
+                vram_ += bytes;
+                basalt::log::info("basalt mtp", "external Q4_0 draft head over %lld base rows (%.1f MiB)",
+                                  (long long) n_base, (double) bytes / 1048576.0);
+            }
             // context rows follow the base rows
             if (draft_ctx_rows(head->type()) && n_raw > 0) n_xcap_ = kDraftCtxRows;
             xbase_ = n_base;
@@ -250,6 +274,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                      "added token", (long long) n_base, (long long) (n_raw - n_base));
             }
         }
+    }
+    if (!q4_head_path_.empty() && q4_ == nullptr) {
+        err = "mtp: --mtp-q4-head needs a draft vocabulary section";
+        return false;
     }
     if (diag_ == nullptr && exp_flag("spec_log", 0) != 0) {
         diag_stride_ = dvocab_ != nullptr ? n_dvocab_ : n_vocab_;

@@ -19,7 +19,14 @@ Runtime::~Runtime() {
     }
     stop_split_pipeline();
     reader_stop_.store(true);
-    if (reader_.joinable()) reader_.join();
+    if (reader_.joinable()) {
+        // the reader may be waiting for input: wake it until it has seen the flag (a wake can land before its read)
+        while (!reader_done_.load()) {
+            basalt::platform::pipe_read_wake(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        reader_.join();
+    }
     // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
     // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
     if (!basalt::core::gpu_left_running().load()) {

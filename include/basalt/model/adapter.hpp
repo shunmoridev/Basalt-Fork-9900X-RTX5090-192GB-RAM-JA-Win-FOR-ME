@@ -234,6 +234,8 @@ public:
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows() const { return false; }
+    /// Whether sampled requests can use speculative rows while sharing a verifier window with other slots.
+    virtual bool batch_sampled_drafts() const { return true; }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -329,6 +331,28 @@ public:
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
+    /// Request-scoped drafter state. The last accepted pick is available before the target window commits.
+    virtual void request_drafter_begin() {}
+    virtual void request_drafter_end() {}
+    virtual void draft_keep_pick(int32_t, bool) {}
+    virtual bool semi_lossy_drafts() const { return false; }
+    virtual bool scoped_semi_lossy_drafts() const { return semi_lossy_drafts(); }
+    /// A verified mismatch adopted by the request, for drafters that keep the target picks as history.
+    virtual void draft_keep_relaxed(int, int32_t) {}
+    /// Argmax from a sampled verify row, when the verifier already has it on the host.
+    virtual int32_t draft_target_argmax(int) const { return -1; }
+    virtual bool draft_control_token(int32_t) const { return false; }
+    virtual int stale_draft_rows() const { return 0; }
+    virtual int confident_draft_rows() const { return 0; }
+    virtual bool solo_only() const { return false; }
+    virtual Result draft_stale(int32_t, int64_t, int64_t, int32_t*, float*, int&, bool = false) {
+        return {Status::NotImplemented, "this session cannot draft from stale context"};
+    }
+    virtual Result draft_catchup(const PrefillRequest&) {
+        return {Status::NotImplemented, "this session cannot catch up its draft context"};
+    }
+    virtual void draft_catchup_end() {}
+    virtual bool keeps_inactive_draft_history() const { return false; }
     /// A hook the next draft_begin may run once its kernels are launched, before it waits for them (the engine's commit
     /// bookkeeping and the tokens' output then run in the drafter's shadow); null clears it. The engine runs the hook
     /// itself after draft_begin when the session did not.

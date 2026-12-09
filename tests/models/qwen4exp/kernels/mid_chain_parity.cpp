@@ -129,11 +129,21 @@ struct Bufs {
 };
 }  // namespace
 
-// --a3b-bench: the mid chain at Qwen4-35B-A3B's widths (2048 wide, 32 GDN value heads, Q6_K projections), cold weights (48
-// distinct layers, more than L2 holds), plain launches in a graph: the whole chain, its projection pair alone (the weight
-// stream without the recurrence), today's dense_tc_pair, and dense_tc over the same bytes as one projection; then the chain's
-// phase times from its stamps.  Timing only: the inputs are random and nothing is compared.
-static int a3b_bench() {
+// random int8-row weights (native_mmvq.hpp's kNativeI8Row): the codes row by row, then one float scale a row
+std::vector<uint8_t> rand_i8row_host(size_t rows, size_t cols, std::mt19937& r) {
+    std::vector<uint8_t> w(rows * cols + rows * 4);
+    for (size_t k = 0; k < rows * cols; ++k) w[k] = (uint8_t) (r() & 0xff);
+    std::uniform_real_distribution<float> ud(0.5e-3f, 2e-3f);
+    for (size_t k = 0; k < rows; ++k) { const float sc = ud(r); std::memcpy(&w[rows * cols + 4 * k], &sc, 4); }
+    return w;
+}
+
+// --a3b-bench: the mid chain at Qwen4-35B-A3B's widths (2048 wide, 32 GDN value heads), for Q6_K projections and for the
+// int8-row ones the NVFP4 packs carry, cold weights (48 distinct layers, more than L2 holds), plain launches in a graph: the
+// whole chain, its projection pair alone (the weight stream without the recurrence), today's dense_tc_pair, and dense_tc over
+// the same bytes as one projection; then the chain's phase times from its stamps (Q6_K only: the int8-row form has no
+// stamping build).  Timing only: the inputs are random and nothing is compared.
+static int a3b_bench_type(int ty) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO_IN = ZV, NO = N, NB = N / 256;
@@ -157,8 +167,11 @@ static int a3b_bench() {
     struct L3 { uint8_t *wq, *wz, *wo, *wcat; K::DecRecArgs rec; };
     std::vector<L3> ls(NL);
     for (auto& l : ls) {
-        auto hq = rand_type_host(14, (size_t) NQ * NB, rng), hz = rand_type_host(14, (size_t) NZ * NB, rng);
-        l.wq = upload(hq); l.wz = upload(hz); l.wo = upload(rand_type_host(14, (size_t) NO * (NO_IN / 256), rng));
+        const bool i8 = ty == K::kNativeI8Row;
+        auto hq = i8 ? rand_i8row_host(NQ, N, rng) : rand_type_host(ty, (size_t) NQ * NB, rng);
+        auto hz = i8 ? rand_i8row_host(NZ, N, rng) : rand_type_host(ty, (size_t) NZ * NB, rng);
+        l.wq = upload(hq); l.wz = upload(hz);
+        l.wo = upload(i8 ? rand_i8row_host(NO, NO_IN, rng) : rand_type_host(ty, (size_t) NO * (NO_IN / 256), rng));
         hq.insert(hq.end(), hz.begin(), hz.end());
         l.wcat = upload(hq);
         K::DecRecArgs& a = l.rec;
@@ -178,15 +191,16 @@ static int a3b_bench() {
     }
     auto margs = [&](const L3& l, int T, int ord) {
         K::MidChainArgs a;
-        a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = 14;
+        a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = ty;
         a.rec = l.rec; a.bo = bo; a.ord = ord;
-        a.out = K::mid_chain_out_exact(14, l.wo, ZV, N);
+        a.out = K::mid_chain_out_exact(ty, l.wo, ZV, N);
         return a;
     };
     if (!K::mid_chain_supported(margs(ls[0], 1, 0))) { std::printf("a3b bench: the mid chain does not take this shape\n"); return 1; }
-    const double pair_mb = (double) (NQ + NZ) * NB * 210 / 1e6;
-    std::printf("Qwen4-35B-A3B mid chain (Q6_K pair %.2f MB a layer, out in the chain: %s), cold: %d distinct layers, plain launches in a graph, %d reps\n",
-                pair_mb, margs(ls[0], 1, 0).out ? "yes" : "no", NL, reps);
+    const bool i8 = ty == K::kNativeI8Row;
+    const double pair_mb = i8 ? (double) (NQ + NZ) * (N + 4) / 1e6 : (double) (NQ + NZ) * NB * 210 / 1e6;
+    std::printf("Qwen4-35B-A3B mid chain (%s pair %.2f MB a layer, out in the chain: %s), cold: %d distinct layers, plain launches in a graph, %d reps\n",
+                i8 ? "int8-row" : "Q6_K", pair_mb, margs(ls[0], 1, 0).out ? "yes" : "no", NL, reps);
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     cudaEvent_t e0, e1;
@@ -194,10 +208,13 @@ static int a3b_bench() {
     enum { kChain, kPair, kOldPair, kDense, kModes };
     const char* names[] = {"mid_chain (pair + recurrence)", "mid_chain pair only", "dense_tc_pair (today's pair kernel)", "dense_tc, same bytes as one projection"};
     std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
-    const bool dense_ok = K::dense_tc_supported(14, N, NQ + NZ, ls[0].wcat);
+    // dense_tc over the concatenated bytes: a block format only (the int8-row form keeps its scales after all the codes)
+    const bool dense_ok = !i8 && K::dense_tc_supported(ty, N, NQ + NZ, ls[0].wcat);
+    const bool pair_ok = K::dense_tc_pair_supported(ty, ty, N);
     for (const int T : {1, 3, 8}) {
         for (int m = 0; m < kModes; ++m) {
             if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
+            if (m == kOldPair && !pair_ok) { std::printf("  %d   %-40s (dense_tc_pair does not take this type)\n", T, names[m]); continue; }
             cudaGraph_t g; cudaGraphExec_t ge;
             CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
             for (int i = 0; i < NL; ++i) {
@@ -207,9 +224,9 @@ static int a3b_bench() {
                     a.pair_only = m == kPair;
                     K::mid_chain(a, s);
                 } else if (m == kOldPair) {
-                    K::dense_tc_pair(14, ls[i].wq, qkv, NQ, 14, ls[i].wz, z, NZ, xq, N, T, s);
+                    K::dense_tc_pair(ty, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
                 } else {
-                    K::dense_tc(14, ls[i].wcat, xq, ycat, N, NQ + NZ, T, s);
+                    K::dense_tc(ty, ls[i].wcat, xq, ycat, N, NQ + NZ, T, s);
                 }
             }
             CK(cudaStreamEndCapture(s, &g));
@@ -226,6 +243,11 @@ static int a3b_bench() {
             std::printf("  %d   %-40s %8.2f   %7.1f\n", T, names[m], us, pair_mb * 1e3 / us);
             CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
         }
+    }
+    if (i8) {   // no stamping build of the int8-row form
+        const cudaError_t e = cudaDeviceSynchronize();
+        std::printf("a3b bench (int8-row): %s\n", cudaGetErrorString(e));
+        return e == cudaSuccess ? 0 : 1;
     }
     // the phase times of the stamping instance: us from the first CTA's pass of the wait; median over the layers
     int dev = 0, sms = 0;
@@ -274,6 +296,11 @@ static int a3b_bench() {
     const cudaError_t e = cudaDeviceSynchronize();
     std::printf("a3b bench: %s\n", cudaGetErrorString(e));
     return e == cudaSuccess ? 0 : 1;
+}
+
+static int a3b_bench() {
+    const int q6k = a3b_bench_type(14);
+    return a3b_bench_type(K::kNativeI8Row) | q6k;
 }
 
 // --a3b-parity: the mid chain at Qwen4-35B-A3B's widths against the kernels it replaces (dense_tc_pair, dec_gdn_rec, and the

@@ -347,6 +347,40 @@ bool pipe_wait_readable(int fd, int timeout_ms) {
 #endif
 }
 
+int64_t pipe_read_stoppable(int fd, void* dst, size_t n, const std::atomic<bool>& stop) {
+    if (fd < 0) { errno = EBADF; return -1; }
+#if defined(_WIN32)
+    // a blocking read: a pipe can be waited on only by polling it, and a poll sleeps a timer tick per wake
+    const HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE) return stop.load() ? -2 : pipe_read(fd, dst, n);
+    const DWORD chunk = (DWORD) std::min<size_t>(n, (size_t) INT_MAX);
+    for (;;) {
+        if (stop.load()) return -2;
+        DWORD got = 0;
+        if (ReadFile(h, dst, chunk, &got, nullptr)) return (int64_t) got;
+        const DWORD e = GetLastError();
+        if (e == ERROR_OPERATION_ABORTED) continue;   // woken: ends if stopped, else reads again
+        if (e == ERROR_BROKEN_PIPE) return 0;         // the writer is gone: the end of the stream
+        errno = EIO;
+        return -1;
+    }
+#else
+    while (!pipe_wait_readable(fd, 100))
+        if (stop.load()) return -2;
+    return pipe_read(fd, dst, n);
+#endif
+}
+
+void pipe_read_wake(int fd) {
+#if defined(_WIN32)
+    if (fd < 0) return;
+    const HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h != INVALID_HANDLE_VALUE) (void) CancelIoEx(h, nullptr);
+#else
+    (void) fd;   // the reader polls in slices and sees its flag
+#endif
+}
+
 int child_wait(Child& c, int timeout_ms) {
 #if defined(_WIN32)
     if (c.handle == nullptr) return -1;

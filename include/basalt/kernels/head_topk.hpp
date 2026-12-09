@@ -24,6 +24,7 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 /// scoring head row row_ids[p] (a negative entry scores nothing) and naming it by that row. A list whose length is a
 /// multiple of 128 takes the few-column producers.
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream,
+         const float* bias = nullptr);
 
 }  // namespace basalt::kernels::head_topk

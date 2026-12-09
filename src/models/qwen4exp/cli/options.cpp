@@ -145,6 +145,12 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 }
 
 bool normalize_speculation_options(Options& o) {
+    using namespace basalt::kernels;
+    if (o.serve && o.spec > kVerifySegMaxT) {
+        o.spec = std::min(o.spec, o.batch > 1 ? kVerifySegMaxT : kVerifySoloMaxT);
+        if (o.spec > kVerifySegMaxT)
+            o.mtp_max_t = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, kVerifySegMaxT) : kVerifySegMaxT;
+    }
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
     const bool no_spec = o.serve && o.spec < 2;
@@ -159,7 +165,7 @@ bool normalize_speculation_options(Options& o) {
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
+        if (!o.serve || o.spec <= kVerifySegMaxT) o.spec = std::min(o.spec + 2, kVerifySegMaxT);
     }
     return no_spec;
 }

@@ -79,15 +79,17 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             o.top_p = v;
         }
-        else if (a == "--temperature") {
-            const char* raw = next("--temperature");
+        else if (a == "--temperature" || a == "--think-temp" || a == "--answer-temp") {
+            const char* raw = next(a.c_str());
             char* end = nullptr;
             const float v = std::strtof(raw, &end);
             if (end == raw || *end != '\0' || !std::isfinite(v) || v < 0.0f) {
-                basalt::log::error("basalt", "--temperature needs a finite number >= 0");
+                basalt::log::error("basalt", "%s needs a finite number >= 0", a.c_str());
                 return 2;
             }
-            o.temperature = v;
+            if (a == "--think-temp") o.think_temperatures.think = v;
+            else if (a == "--answer-temp") o.think_temperatures.answer = v;
+            else o.temperature = v;
         }
         else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_given = true; }
         else if (a == "--pool-affinity") {
@@ -201,16 +203,19 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--prompt-prewarm") o.prompt_prewarm = true;
+        else if (a == "--workspace-suffix-dir") o.workspace_suffix_dir = next("--workspace-suffix-dir");
+        else if (a == "--think-shadow-suffix") o.think_shadow_suffix = true;
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-prefault-mib" || a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
                  a == "--conversation-cache-min-tokens" || a == "--conversation-cache-disk-min-tokens" ||
                  a == "--conversation-cache-disk-queue-mib" || a == "--ram-reserve-mib" ||
-                 a == "--checkpoint-pool-mib") {
+                 a == "--workspace-suffix-mb" || a == "--checkpoint-pool-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
+            const int64_t limit = a == "--workspace-suffix-mb" ? 16384 : a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
                                   a == "--conversation-cache-disk-min-tokens"
                                   ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
@@ -226,6 +231,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-disk-min-tokens") o.conversation_cache_disk_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
+            else if (a == "--workspace-suffix-mb") o.workspace_suffix_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--conversation-cache-eviction") {
