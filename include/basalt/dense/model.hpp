@@ -18,9 +18,12 @@
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace basalt::core { class ExpertTier; }
 
 namespace basalt::dense {
 
@@ -65,6 +68,8 @@ struct Layer {
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
+    const float* router_bias = nullptr;   ///< [moe_experts], selection only
+    int tier_layer = -1;   ///< index in Options::expert_tier
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
@@ -122,6 +127,8 @@ struct Weights {
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
     const float* out_norm = nullptr;
     Linear head;
+    const uint16_t* host_embd = nullptr;   ///< host address of the mapped BF16 embedding
+    std::map<int32_t, std::vector<uint16_t>> exact_head;   ///< original head rows retained by the converter
     Mtp mtp;
     BlockDrafter dflash;
 };
@@ -135,6 +142,7 @@ struct Options {
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;                 ///< run the pack's drafter
     Drafter drafter = Drafter::None;    ///< which one
+    core::ExpertTier* expert_tier = nullptr;   ///< immutable expert homes owned by the adapter
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images

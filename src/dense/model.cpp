@@ -732,8 +732,15 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    if (!arena.reserve(floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
+    const size_t stage_bytes = m.o.expert_tier ? std::min(P, E) * kernels::moe::blob_bytes((int) H, (int) F) : 0;
+    if (!arena.reserve(stage_bytes + (stage_bytes ? E * 8 + 512 : 0) + floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
         return false;
+    if (stage_bytes) {
+        ms.staged = arena.take<uint8_t>(stage_bytes);
+        ms.staged_table = arena.take<unsigned long long>(E);
+        ms.route_ids.resize(P);
+        ms.host_table.resize(E);
+    }
     ms.logits = arena.take<float>(R * (E + 1));
     ms.idx = arena.take<int32_t>(R * K);
     ms.wgt = arena.take<float>(R * K);

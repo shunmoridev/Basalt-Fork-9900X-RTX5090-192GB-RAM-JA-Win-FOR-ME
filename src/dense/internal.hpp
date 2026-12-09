@@ -111,6 +111,10 @@ constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
+    uint8_t* staged = nullptr;
+    unsigned long long* staged_table = nullptr;
+    std::vector<int32_t> route_ids;
+    std::vector<unsigned long long> host_table;
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
     void* a4x = nullptr;         // the chunk's rows as FP4 token planes, and their token scales
     float* gsx = nullptr;
@@ -331,7 +335,8 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
 /// st.logits and the GDN rows for the commit.
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree = nullptr);
+                    std::string& err, const kernels::DraftTree* tree = nullptr, const float* input_row = nullptr,
+                    float* final_hidden = nullptr);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
 /// most Model::rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
 /// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into

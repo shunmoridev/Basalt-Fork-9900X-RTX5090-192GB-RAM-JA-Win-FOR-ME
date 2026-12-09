@@ -84,6 +84,39 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
     }
 }
 
+// One warp selects on corrected logits and normalizes only the selected original values.
+__global__ void biased_top_k(const float* logits, const float* bias, int ld, int experts, int used, int32_t* ids, float* weights) {
+    __shared__ float scores[kMaxExperts];
+    const int lane = threadIdx.x;
+    const float* row = logits + (size_t) blockIdx.x * ld;
+    for (int e = lane; e < experts; e += 32) scores[e] = fmaxf(-INFINITY, row[e] + bias[e]);
+    __syncwarp();
+    int selected[kMaxUsed];
+    float maximum = -INFINITY;
+    for (int k = 0; k < used; ++k) {
+        float best = -INFINITY;
+        int id = INT_MAX;
+        for (int e = lane; e < experts; e += 32)
+            if (scores[e] > best || (scores[e] == best && e < id)) { best = scores[e]; id = e; }
+        for (int d = 16; d; d >>= 1) {
+            const float v = __shfl_xor_sync(0xffffffffu, best, d);
+            const int i = __shfl_xor_sync(0xffffffffu, id, d);
+            if (v > best || (v == best && i < id)) { best = v; id = i; }
+        }
+        selected[k] = id;
+        maximum = fmaxf(maximum, row[id]);
+        if (lane == 0) scores[id] = NAN;   // excluded even when the remaining scores are all -infinity
+        __syncwarp();
+    }
+    const float value = lane < used ? expf(row[selected[lane]] - maximum) : 0.0f;
+    const float sum = warp_sum(value);
+    if (lane < used) {
+        const size_t i = (size_t) blockIdx.x * used + lane;
+        ids[i] = selected[lane];
+        weights[i] = value / sum;
+    }
+}
+
 // the pairs grouped by expert (one block: a prompt chunk's pairs are few)
 __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__ idx, int pairs, int n_used, int n_expert,
                                                      int32_t* __restrict__ bounds, int32_t* __restrict__ tok,
@@ -181,23 +214,27 @@ size_t blob_bytes(int hidden, int ff) { return (tail_offset(hidden, ff) + 16 + 1
 
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream) {
     if (T <= 0) return;
-    if (hidden != 2048) {
-        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
+    if (hidden != 2048 && hidden != 3072) {
+        basalt::log::error("basalt", "moe router: unsupported hidden width %d", hidden);
         std::abort();
     }
     // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
-    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
+    if (hidden == 3072)
+        launch_pdl(router_kernel<12>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0,
+                   (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    else launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
                rows, logits, ld);
     check("moe router");
 }
 
-void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream) {
+void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream, const float* bias) {
     if (T <= 0) return;
     if (n_expert > kMaxExperts || n_used > kMaxUsed || n_used > n_expert) {
         basalt::log::error("basalt", "moe top_k: %d experts, %d used", n_expert, n_used);
         std::abort();
     }
-    launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
+    if (bias) biased_top_k<<<T, 32, 0, (cudaStream_t) stream>>>(logits, bias, ld, n_expert, n_used, idx, wgt);
+    else launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
     check("moe top_k");
 }
 

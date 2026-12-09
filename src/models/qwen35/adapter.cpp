@@ -5,6 +5,7 @@
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
@@ -23,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -77,6 +79,13 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
 // The device bytes a weight takes: its payload in its card's weight block, 256-byte aligned (load_weights carves every
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
 uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
+
+// Small optional tensors read directly from the mapped pack must fit before the host dereferences them.
+bool readable(const GgufFile& gg, const TensorInfo& t, size_t alignment) {
+    if (gg.data_start() > gg.file_size() || t.offset > gg.file_size() - gg.data_start()) return false;
+    const uint64_t off = gg.data_start() + t.offset;
+    return off % alignment == 0 && tensor_payload_bytes(t) <= gg.file_size() - off;
+}
 
 // Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
@@ -144,6 +153,9 @@ class Loaded final : public model::LoadedModel, private model::PeerHooks, privat
 public:
     ~Loaded() override {
         model_.reset();
+        tier_.reset();
+        if (tier_rows_) cudaFreeHost(tier_rows_);
+        if (tier_fd_ >= 0) platform::close_fd(tier_fd_);
         for (auto& [dev, b] : blocks_) {
             const core::OnDevice on(dev);
             cudaFree(b.base);
@@ -156,6 +168,7 @@ public:
 
     std::string gpu_report(int card) const override {
         if (card < 0) return {};
+        if (tier_ && (card > 0 || tier_->peer())) return tier_->peer_report((size_t) card);
         if (split_at_ > 0) return split_report((size_t) card);
         if (card == 0) return peer_main();
         return peer_report((size_t) card);
@@ -172,6 +185,7 @@ public:
     }
 
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
+        if (std::string err; tier_ && !tier_->attach(err)) return {model::Status::Error, err};
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
         if (stage_.device >= 0) {
             std::string err;
@@ -236,15 +250,15 @@ private:
         // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
         o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
-        if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
-            err = "qwen35moe: one card and the pack's MTP drafter only";
+        if (moe_ && ((req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer) || want_block)) {
+            err = "qwen35moe: expert peer mode and the pack's MTP drafter only";
             return false;
         }
-        if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
+
         dense::BlockDrafter bd_meta;
         if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
         if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
-        if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
+        if (!moe_ && req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
@@ -266,7 +280,9 @@ private:
             }
         }
         // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
-        if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
+        if (!moe_ && split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
+        if (moe_ && !plan_experts(req, g, o, want_mtp, err)) return false;
+        o.expert_tier = tier_.get();
         dense::Weights w;
         const int H = g.n_embd;
         // the token embedding stays in page-locked host memory; the kernels read the rows they need
@@ -291,6 +307,23 @@ private:
             return false;
         }
         w.embd = (const uint16_t*) dev_embd;
+        w.host_embd = (const uint16_t*) embd_;
+        if (const TensorInfo* t = gg.find("haru.output_control.weight")) {
+            if (t->type != kTypeBf16 || t->shape != std::vector<uint64_t>{(uint64_t) H, 2} || !readable(gg, *t, alignof(uint16_t))) {
+                err = "haru.output_control.weight: expected two BF16 head rows";
+                return false;
+            }
+            const auto* row = reinterpret_cast<const uint16_t*>(gg.tensor_data(*t));
+            for (const char* key : {"haru.pad_token_id", "haru.eop_token_id"}) {
+                const auto* id = gg.get(key);
+                if (!id || id->type != MetaType::U64 || id->u >= (uint64_t) g.n_vocab || w.exact_head.contains((int) id->u)) {
+                    err = std::string("invalid control head id: ") + key;
+                    return false;
+                }
+                w.exact_head[(int) id->u].assign(row, row + H);
+                row += H;
+            }
+        }
         w.out_norm = floats(gg, "output_norm.weight", H, err);
         if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
         const int AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
@@ -392,7 +425,7 @@ private:
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
-                                (req.gpus.cards.size() < 2 ? 0
+                                (moe_ || req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
         if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
@@ -408,6 +441,11 @@ private:
         }
         model_ = dense::make_model(g, w, o, err);
         if (!model_) return false;
+        if (tier_) {
+            core::ExpertTier::Reserve room;
+            room.homes = room.copies = room.beside_homes = need_b;
+            if (!tier_->open(room, tier_rows_, plan_, err)) return false;
+        }
         if (many) {
             std::vector<int> devs;
             devs.reserve(req.gpus.cards.size());
@@ -584,13 +622,30 @@ private:
             !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
             return false;
         L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-        L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+        if (const TensorInfo* bias = gg.find(p + "exp_probs_b.bias")) {
+            if (bias->type != kTypeF32 || bias->shape != std::vector<uint64_t>{(uint64_t) g.moe_experts} ||
+                !readable(gg, *bias, alignof(float))) {
+                err = bias->name + ": expected an F32 vector with one entry per expert";
+                return false;
+            }
+            const float* values = reinterpret_cast<const float*>(gg.tensor_data(*bias));
+            if (!std::all_of(values, values + g.moe_experts, [](float v) { return std::isfinite(v); })) {
+                err = bias->name + ": expected finite selection biases";
+                return false;
+            }
+            if (std::any_of(values, values + g.moe_experts, [](float v) { return v != 0.0f; })) {
+                L.router_bias = (const float*) upload(gg, *bias, err);
+                if (!L.router_bias) return false;
+            }
+        }
+        if (tier_ && il < g.n_layers) L.tier_layer = il;
+        else L.experts = experts_dev_ + (tier_ ? 0 : (uint64_t) il * layer_bytes_);
         return L.router != nullptr;
     }
 
-    // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
-    // `experts` and `mtp/experts` sections in the start's pass
-    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
+    // The main experts use contiguous VRAM when they fit. MTP always keeps its one layer on the main card.
+    bool plan_experts(const model::LoadRequest& req, const dense::Geometry& g, const dense::Options& o, bool mtp, std::string& err) {
+        const std::string& path = req.paths.front();
         core::ModelFile file;
         core::ModelSources srcs;
         if (!file.open(path, err)) return false;
@@ -603,9 +658,57 @@ private:
                   std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
             return false;
         }
-        if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
+        size_t free_b = 0, total_b = 0;
+        core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t state = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, 0);
+        const uint64_t workspace = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+        const uint64_t budget = state * (o.kv_pool ? 1 : o.sessions) + workspace + ((uint64_t) vram_reserve(req).mib << 20);
+        if (main_bytes + mtp_bytes + budget > free_b || req.gpus.cards.size() > 1 ||
+            req.diag_tier_vram >= 0 || req.expert_cache > 0 || req.diag_tier_ram >= 0) {
+            core::ExpertTierSpec spec;
+            spec.name = "qwen35moe";
+            spec.area = "basalt qwen35moe";
+            spec.path = path;
+            spec.fd = tier_fd_ = platform::open_fd_utf8(path);
+            if (tier_fd_ < 0) { err = "qwen35moe: cannot open experts"; return false; }
+            spec.range = srcs.experts;
+            spec.n_layers = g.n_layers;
+            spec.n_expert = g.moe_experts;
+            spec.top_k = g.moe_used;
+            spec.n_embd = g.n_embd;
+            spec.n_ff = g.moe_ff;
+            for (int il = 0; il < g.n_layers; ++il) {
+                core::ExpertTierSpec::Layer layer;
+                layer.gu_type = layer.d_type = kTypeNvfp4;
+                layer.offset = (uint64_t) il * layer_bytes_;
+                layer.blob_bytes = layer_bytes_ / g.moe_experts;
+                spec.layers.push_back(layer);
+            }
+            spec.gpus = req.gpus;
+            spec.diag_tier_vram = req.diag_tier_vram;
+            spec.diag_tier_ram = req.diag_tier_ram;
+            spec.diag_tier_frozen = req.diag_tier_frozen;
+            spec.expert_cache = req.expert_cache;
+            spec.expert_profile = req.expert_profile;
+            spec.resident_budget = req.resident_budget;
+            spec.vram_reserve_mib = vram_reserve(req).mib;
+            spec.peer_reserve_mib = req.peer_reserve_mib;
+            spec.pool_workers = req.pool_workers;
+            spec.pool_affinity = req.pool_affinity;
+            spec.pool_affinity_given = req.pool_affinity_given;
+            spec.keep_homes = true;
+            if (req.gpus.cards.size() > 1 &&
+                cudaHostAlloc((void**) &tier_rows_, (size_t) core::ExpertTier::kMaxWindow * g.n_embd * sizeof(float),
+                              cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                err = "qwen35moe: cannot allocate peer input rows";
+                return false;
+            }
+            tier_ = std::make_unique<core::ExpertTier>(std::move(spec));
+        }
+        const uint64_t local_main = tier_ ? 0 : main_bytes;
+        if (local_main + mtp_bytes && cudaMalloc((void**) &experts_dev_, local_main + mtp_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
-            err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
+            err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((local_main + mtp_bytes) >> 20)) +
                   " MiB of experts";
             return false;
         }
@@ -618,9 +721,9 @@ private:
             cudaGetDevice(&it.device);
             plan_.add(it);
         };
-        add(srcs.experts, 0);
-        if (mtp) add(srcs.mtp_experts, main_bytes);
-        dev_bytes_ += main_bytes + mtp_bytes;
+        if (!tier_) add(srcs.experts, 0);
+        if (mtp) add(srcs.mtp_experts, local_main);
+        dev_bytes_ += local_main + mtp_bytes;
         return true;
     }
 
@@ -835,6 +938,9 @@ private:
     uint64_t dev_bytes_ = 0;
     void* embd_ = nullptr;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    std::unique_ptr<core::ExpertTier> tier_;
+    float* tier_rows_ = nullptr;
+    int tier_fd_ = -1;
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
@@ -881,7 +987,9 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override {
+        return moe_ ? program::GpuModes{8, 0, 0} : program::GpuModes{2, 8, 0};
+    }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         (void) code;
