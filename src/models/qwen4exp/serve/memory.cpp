@@ -99,8 +99,10 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e) {
 bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
+    if (vram_start_reserve_mib < 0) vram_start_reserve_mib = o.vram_reserve_mib;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
-    const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
+    const long long reserve = bare ? (long long) (for_sleep ? o.vram_reserve_mib : vram_start_reserve_mib)
+                                   : std::strtoll(cmd.c_str() + 4, &end, 10);
     if (!bare && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
     if (reserve < vram_floor_mib() && !for_sleep) {
         e = "VRAM: a reserve below " + std::to_string(vram_floor_mib()) + " MiB is too small for what is allocated "
@@ -130,9 +132,14 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         return false;
     }
     const auto t0 = Clock::now();
+    // The lent VRAM stays free until the next VRAM command: the elastic KV's grows and the cache's regrow, the prompt
+    // read's own buffers and the solo graphs all keep this reserve.  A SLEEP's figure is no reserve to keep: WAKE
+    // returns to the one in force.
+    if (!for_sleep) o.vram_reserve_mib = reserve;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
+    const int64_t want_free = ((int64_t) reserve << 20) + (kv_floor > 0 ? pool_headroom() : 0),
+                  mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
@@ -247,6 +254,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
                   (long long) (free_b >> 20), (long long) o.prefill_chunk, (long long) (src.homes_bytes() >> 20));
     if (reply != nullptr) *reply = line;
     else std::fputs(line, stdout);
+    kv_ceiling_note();
     return true;
 }
 
