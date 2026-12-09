@@ -49,11 +49,12 @@ Revisit when the serving loop gains a clocked full-duplex session type.
 
 | | |
 | --- | --- |
-| GPU power limit | not recorded |
+| GPU power limit | not recorded for the first rows; 402.5 W for the QAT row |
 | Load | about 50 s: 41-44 experts a layer in VRAM, the rest (about 51 GiB) in pinned RAM |
 | Backbone, one frame | 75-79 ms median |
 | Audio side (bf16, GPU), one frame | 17 ms median alone, 22 ms beside the backbone |
 | One live frame through the server (60 frames) | 110 ms median, 124.5 ms p95, 129 ms max (budget 133 ms) |
+| Same, QAT pack, 6144 MiB reserve, 402.5 W limit (three runs) | 97-112 ms median, 113-129 ms p95, 121-134 ms max; the first run after another model left the card was the slowest |
 
 The live run placed 32 experts per layer in VRAM with a 3072 MiB reserve. Reproduce it with
 `HARU_FRAMES=60 python -m pytest -s serve/haru/test_haru_server.py::test_real_frames`, with
