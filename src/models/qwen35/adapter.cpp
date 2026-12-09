@@ -443,7 +443,8 @@ private:
         if (!model_) return false;
         if (tier_) {
             core::ExpertTier::Reserve room;
-            room.homes = room.copies = room.beside_homes = need_b;
+            // what the KV pool takes after the tier: one conversation (in need_b) and the pool's own spare
+            room.homes = room.copies = room.beside_homes = need_b + dense::kv_pool_spare(*model_);
             if (!tier_->open(room, tier_rows_, plan_, err)) return false;
         }
         if (many) {

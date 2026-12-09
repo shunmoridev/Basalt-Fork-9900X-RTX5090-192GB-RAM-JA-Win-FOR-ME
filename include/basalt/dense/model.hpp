@@ -191,6 +191,9 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 /// of the whole context (true without). Sessions cost the pool nothing idle: running ones are admitted by its pages, and the
 /// newest give way to a conversation the pool cannot otherwise hold (preemption).
 bool room_for_session(Model& m, uint64_t reserve);
+/// Device memory size_kv_pool leaves free beside the reserve (the engine's later allocations, the prompt workspace not yet
+/// placed); an expert tier sized before the pool must leave it too.
+uint64_t kv_pool_spare(const Model& m);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the
