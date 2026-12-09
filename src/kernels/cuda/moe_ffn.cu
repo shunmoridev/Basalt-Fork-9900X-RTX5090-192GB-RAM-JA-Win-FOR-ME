@@ -85,7 +85,6 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
     }
 }
 
-// One warp selects on corrected logits and normalizes only the selected original values.
 __global__ void biased_top_k(const float* logits, const float* bias, int ld, int experts, int used, int32_t* ids, float* weights) {
     __shared__ float scores[kMaxExperts];
     const int lane = threadIdx.x;
@@ -206,9 +205,7 @@ void check(const char* what) {
 }
 
 
-// NVFP4 activation quantization as quantization-aware training applies it (ModelOpt's per-expert input scale s): a block of
-// 16 values gets the scale e4m3(min(amax / (6 s), 448)) * s, its values the nearest-even E2M1 code times that scale. The
-// arithmetic is correctly rounded FP32 in the reference's order (the file may build with fast math).
+// Match ModelOpt's nearest-even E2M1 rounding and FP32 operation order even under fast math.
 __device__ __forceinline__ float e2m1_magnitude(float m) {
     const int i = (m > 0.25f) + (m >= 0.75f) + (m > 1.25f) + (m >= 1.75f) + (m > 2.5f) + (m >= 3.5f) + (m > 5.0f);
     constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -225,7 +222,6 @@ __device__ __forceinline__ void fake_quant16(float (&v)[16], float s) {
     for (int j = 0; j < 16; ++j) v[j] = __fmul_rn(copysignf(e2m1_magnitude(fabsf(__fdiv_rn(v[j], div))), v[j]), step);
 }
 
-// one thread a 16-value block: pair p's row of x[p / k], its expert's scale
 __global__ void fake_quant_pairs_kernel(const float* x, const int32_t* ids, int pairs, int k, int hidden, const float* scale,
                                         float* out) {
     const int blocks = hidden / 16;
@@ -245,7 +241,7 @@ __global__ void fake_quant_pairs_kernel(const float* x, const int32_t* ids, int 
     for (int q = 0; q < 4; ++q) d[q] = make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
 }
 
-// in place on f16 rows of entries; an aligned 16 of the xh_pos layout is one logical block, so the block's set is the same
+// Each aligned group of 16 in xh_pos contains one logical quantization block.
 __global__ void fake_quant_h_kernel(__half* h, const int32_t* dst, const int32_t* ids, int entries, int ff, const float* scale) {
     const int blocks = ff / 16;
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;

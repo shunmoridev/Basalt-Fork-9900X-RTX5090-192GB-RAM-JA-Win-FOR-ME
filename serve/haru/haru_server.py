@@ -78,7 +78,7 @@ class Conversation:
                 yield int(token), extra
 
         hidden = self.slot.prefill(rows())
-        if torch.cuda.is_available():   # the voice reference's encode leaves large cached blocks; the backbone shares the card
+        if torch.cuda.is_available():   # Release cached voice-encoding blocks for the backbone.
             torch.cuda.empty_cache()
         return self._emit(hidden, started)
 
@@ -96,7 +96,7 @@ class Conversation:
 
     def _emit(self, hidden, started):
         settings = self.settings
-        logits = self.slot.logits(hidden).to(self.generator.device)   # sampled with the audio side's generator
+        logits = self.slot.logits(hidden).to(self.generator.device)
         self.dry.apply(logits)  # PAD/EOP are exempt and already contain the FP32 results
         if self.index == 0 and settings.speak_first:
             logits[self.banned] = -torch.inf
@@ -107,13 +107,13 @@ class Conversation:
         pcm = self.audio.decode(self.latent).numpy()
         frame = Frame(pcm, self.token, text, self.index, perf_counter() - started)
         self.times.append(frame.seconds * 1000)
-        if len(self.times) == 75:   # every 10 s of conversation: the frames' own time against the 133 ms they have
+        if len(self.times) == 75:   # 75 frames span 10 s at 133 ms per frame.
             t = sorted(self.times)
             logging.getLogger("haru.basalt").info("frames %d-%d: step ms median %.1f p95 %.1f max %.1f", self.index - 74,
                                                   self.index, t[37], t[71], t[-1])
             self.times.clear()
         self.index += 1
-        # each later frame takes one backbone position: stop while the context still holds the last one
+        # Each subsequent frame needs one backbone position.
         remaining = getattr(self.slot, "remaining", None)
         frame.done = self.index >= settings.max_frames or (remaining is not None and remaining < 1)
         return frame
@@ -125,8 +125,7 @@ class Conversation:
 
 
 class Backend:
-    """`release_dir`: config.json and tokenizer.json. Without `audio_weights` the audio is FakeAudio's; without `pack`
-    the backbone is DummySlot's (both for tests)."""
+    """release_dir requires config.json and tokenizer.json. Omitting audio_weights selects FakeAudio, omitting pack selects DummySlot."""
 
     def __init__(self, release_dir, audio_weights=None, pack=None, engine_bin=None, device="cuda", max_context=8192,
                  vram_reserve_mib=None, slot_factory=None):
@@ -136,7 +135,7 @@ class Backend:
         self.device, self.max_context, self.vram_reserve_mib = device, max_context, vram_reserve_mib
         self.slot_factory = slot_factory
         self.engine = None
-        self.spawned = None   # the engine from its process start, also while it loads (shutdown kills it from there)
+        self.spawned = None   # Shutdown needs the process handle even during loading.
         self.tokenizer = None
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haru")
 
@@ -147,7 +146,7 @@ class Backend:
         self.config = HaruConfig.from_file(self.release_dir / "config.json")
         engine = None
         try:
-            if self.pack is not None:   # the backbone first: it sizes its VRAM tier around what the audio side leaves
+            if self.pack is not None:   # Before the audio side: the backbone sizes its VRAM tier from what is free then.
                 engine = BasaltEngine(self.engine_bin, self.pack, self.max_context, self.vram_reserve_mib,
                                       on_spawn=lambda e: setattr(self, "spawned", e))
                 if (engine.hidden_size, engine.vocab) != (self.config.hidden_size, self.config.lm["vocab_size"]) or                         (engine.pad, engine.eop) != (self.config.pad_token_id, self.config.eop_token_id):
@@ -157,7 +156,7 @@ class Backend:
                 self.real_audio = haru_audio.load(self.audio_weights, self.release_dir / "config.json", device=self.device)
             tokenizer = Tokenizer.from_file(str(self.release_dir / "tokenizer.json"))
         except BaseException:
-            if engine is not None or self.spawned is not None:   # a failed load gives the card and the pinned RAM back
+            if engine is not None or self.spawned is not None:   # Release GPU memory and pinned RAM on load failure.
                 (engine or self.spawned).close(timeout=5)
             raise
         if engine is not None:
@@ -171,7 +170,7 @@ class Backend:
         await self.run(self._load)
 
     def ready(self):
-        """Loaded, and the backbone process (when there is one) still serving: a lost one does not come back."""
+        """A lost backbone stays unavailable."""
         return self.tokenizer is not None and (self.engine is None or self.engine.alive)
 
     def _open(self, settings):
@@ -182,8 +181,7 @@ class Backend:
         return await self.run(self._open, settings)
 
     def shutdown(self):
-        """Ends the backbone process first, so a worker blocked on its reply (a frame or the load) returns, then joins
-        the worker."""
+        """Killing the backbone unblocks the worker before the join."""
         engine = self.engine or self.spawned
         if engine is not None:
             engine.kill()

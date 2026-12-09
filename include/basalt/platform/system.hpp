@@ -44,9 +44,8 @@ bool gpu_memory_pages();
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
 void set_stdio_binary();
 
-/// For a process whose standard output carries a binary reply protocol: puts the standard streams in binary mode, moves
-/// the standard output's pipe to the returned stream and points the standard output at standard error, so a line any
-/// part of the engine prints cannot land among the replies. nullptr when the OS refused.
+/// Sets binary stdio and redirects stdout to stderr to keep logs out of binary replies.
+/// Returns the original stdout pipe for replies, or nullptr on failure.
 std::FILE* take_stdout_for_replies();
 
 /// Whether standard error is a terminal that takes ANSI line control (a status line rewritten in place); false for a

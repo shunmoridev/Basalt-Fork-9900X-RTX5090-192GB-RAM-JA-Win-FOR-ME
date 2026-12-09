@@ -1,4 +1,4 @@
-// Compare text and additive rows through the public session entry points on a 35B pack.
+// Requires a 35B Qwen35MoE pack.
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/qwen35/adapter.hpp"

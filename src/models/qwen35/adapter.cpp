@@ -80,7 +80,7 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
 uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
 
-// Small optional tensors read directly from the mapped pack must fit before the host dereferences them.
+// The host dereferences these tensors in the mapped pack, so they must lie inside it.
 bool readable(const GgufFile& gg, const TensorInfo& t, size_t alignment) {
     if (gg.data_start() > gg.file_size() || t.offset > gg.file_size() - gg.data_start()) return false;
     const uint64_t off = gg.data_start() + t.offset;
@@ -444,7 +444,7 @@ private:
         if (!model_) return false;
         if (tier_) {
             core::ExpertTier::Reserve room;
-            // what the KV pool takes after the tier: one conversation (in need_b) and the pool's own spare
+            // need_b already includes one conversation.
             room.homes = room.copies = room.beside_homes = need_b + dense::kv_pool_spare(*model_);
             if (!tier_->open(room, tier_rows_, plan_, err)) return false;
         }
@@ -640,7 +640,6 @@ private:
                 if (!L.router_bias) return false;
             }
         }
-        // a quantization-aware trained pack's expert input scales: both or neither, one positive scale an expert
         const TensorInfo* act_gu = gg.find(p + "exp_act_gu.scale");
         const TensorInfo* act_down = gg.find(p + "exp_act_down.scale");
         if ((act_gu != nullptr) != (act_down != nullptr)) {
@@ -648,7 +647,7 @@ private:
             return false;
         }
         if (act_gu) {
-            // the QAT path hands gate/up FP32 pair rows to the tile kernels, which are built for one expert shape here
+            // QAT tile kernels require this shape for FP32 gate/up pairs.
             if (H != 3072 || g.moe_ff != 1024) {
                 err = p + "exp_act_gu.scale: expert input scales need experts of 3072 x 1024";
                 return false;
@@ -672,7 +671,7 @@ private:
         return L.router != nullptr;
     }
 
-    // The main experts use contiguous VRAM when they fit. MTP always keeps its one layer on the main card.
+    // MTP experts always stay on the main card.
     bool plan_experts(const model::LoadRequest& req, const dense::Geometry& g, const dense::Options& o, bool mtp, std::string& err) {
         const std::string& path = req.paths.front();
         core::ModelFile file;
@@ -691,8 +690,7 @@ private:
         core::gpu_mem_info(&free_b, &total_b);
         const uint64_t state = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, 0);
         const uint64_t workspace = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
-        // what the admission check (plan_load) asks of the card beside contiguous experts: the sessions, the shared and
-        // the routed experts' scratch, the reserve and its margin; past it the experts go to the tier
+        // Match plan_load's admission budget, including its 512 MiB margin.
         const uint64_t budget = state * (o.kv_pool ? 1 : o.sessions) + workspace + dense::moe_scratch_bytes(g, o.sessions, false) +
                                 ((uint64_t) vram_reserve(req).mib << 20) + (512ull << 20);
         if (main_bytes + mtp_bytes + budget > free_b || req.gpus.cards.size() > 1 ||

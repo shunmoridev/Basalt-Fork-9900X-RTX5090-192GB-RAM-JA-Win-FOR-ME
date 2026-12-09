@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
     fails += wrong_idx != 0;
     report("top_k weights", "double softmax", k_stat, 1e-5, 1.0);
 
-    // Bias changes selection; probabilities still use the original scores. Compare a row alone and in a batch.
+    // Bias affects selection only. Weights use the original scores.
     std::vector<float> bias(E);
     for (int e = 0; e < E; ++e) bias[e] = e % 5 == 0 ? 50.0f : -10.0f;
     float* dbias = up(bias);

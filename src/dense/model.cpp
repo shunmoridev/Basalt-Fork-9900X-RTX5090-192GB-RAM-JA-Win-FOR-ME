@@ -731,8 +731,7 @@ bool Model::ensure_chunk(std::string& err) {
 }
 
 namespace {
-// The device bytes of a routed-expert layer's scratch for R rows at a time (moe_scratch's arena); `grouped`: with the
-// grouped FP4 products' buffers, `tiered`: with the staging room of an expert tier.
+// Must cover every arena allocation in moe_scratch.
 size_t moe_scratch_size(const Geometry& g, size_t R, bool grouped, bool tiered) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;

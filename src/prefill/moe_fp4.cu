@@ -1755,7 +1755,6 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 namespace {
-// the SwiGLU product of a batch (BF16, kFF columns) to FP4 tiles for the down product; one instantiation per expert width
 void quantize_bf16(int kFF, unsigned qblocks, const Batch& b, cudaStream_t s) {
     if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
     else if (kFF == 640) quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);

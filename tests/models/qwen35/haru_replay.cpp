@@ -1,9 +1,7 @@
-// Haru: replay a fixed sequence of positions (token id + optional fp32 extra row each) through the public embedding step,
-// one position per call, and write every position's final-norm hidden and the exact PAD/EOP logits, plus the last
-// position's full logits, for comparison with an independent reference.
+// Replay one token per step for comparison with an independent reference.
 //   haru_replay PACK TOKENS.txt EXTRA.f32|- OUT.bin [max_context] [vram_reserve_mib] [repeat]
-// OUT.bin: int32 T, int32 H, int32 V, then f32 hidden[T][H], f32 control[T][2] (PAD, EOP), f32 logits_last[V],
-// f32 ms_per_position[T], f32 nll[T] (the negative log-probability of the next position's token; 0 at the last).
+// OUT.bin: int32 T, int32 H, int32 V, then f32 hidden[T][H] (final norm), f32 control[T][2] (exact PAD, EOP logits), f32 logits_last[V],
+// f32 ms_per_position[T], f32 nll[T] (next-token negative log-probability, 0 at the last position).
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/qwen35/adapter.hpp"
@@ -80,7 +78,7 @@ int main(int argc, char** argv) {
                                     std::span<const int32_t>(ids, 2), std::span<float>(control.data() + t * 2, 2));
             require(r.ok(), r.message);
             ms[t] = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (t + 1 < T) {   // the next token's negative log-probability, in double
+            if (t + 1 < T) {
                 double mx = -1e300, sum = 0.0;
                 for (float v : step_logits) mx = std::max(mx, (double) v);
                 for (float v : step_logits) sum += std::exp((double) v - mx);
