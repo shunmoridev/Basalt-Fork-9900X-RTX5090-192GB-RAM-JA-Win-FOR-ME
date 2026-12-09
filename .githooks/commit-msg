@@ -1,0 +1,8 @@
+#!/bin/sh
+. "$(git rev-parse --show-toplevel)/.githooks/private-patterns.sh"
+
+hits=$(grep -v '^#' "$1" | match_private)
+if [ -n "$hits" ]; then
+    printf 'commit-msg: the message names a local path or machine:\n%s\n' "$hits" >&2
+    exit 1
+fi
