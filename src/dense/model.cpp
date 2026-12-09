@@ -358,9 +358,10 @@ namespace {
 size_t moe_scratch_size(const Geometry& g, size_t R, bool grouped, bool tiered);
 }
 
-uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered) {
+uint64_t moe_scratch_bytes(const Geometry& g, int sessions, bool tiered, bool all_qat) {
     if (g.moe_experts <= 0) return 0;
-    return moe_scratch_size(g, (size_t) kMoeTile, true, tiered) + moe_scratch_size(g, (size_t) window_rows(sessions), false, tiered);
+    return moe_scratch_size(g, moe_tile_rows(g.moe_used, all_qat), !all_qat, tiered) +
+           moe_scratch_size(g, (size_t) window_rows(sessions), false, tiered);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -899,7 +900,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
                           (double) m->encoder->weights_bytes() / 1073741824.0);
     }
-    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+    const bool all_qat = g.moe_experts > 0 && (!w.mtp.present || w.mtp.layer.act_gu) &&
+                         std::all_of(w.layers.begin(), w.layers.end(), [](const Layer& L) { return L.act_gu != nullptr; });
+    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, moe_tile_rows(g.moe_used, all_qat), !all_qat) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;

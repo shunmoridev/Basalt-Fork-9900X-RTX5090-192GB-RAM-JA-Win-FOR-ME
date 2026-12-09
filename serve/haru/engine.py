@@ -1,13 +1,19 @@
 """Wire protocol: src/models/qwen35/haru_engine.cpp."""
+from __future__ import annotations
+
 import struct
 import subprocess
 from collections.abc import Iterable
-from typing import Protocol
+from contextlib import contextmanager
+from threading import Timer
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
-import torch
+from serve.engine import lifeline
 
-Row = tuple[int, torch.Tensor | None]
+if TYPE_CHECKING:
+    import torch
+    Row = tuple[int, torch.Tensor | None]
 
 
 class EngineSlot(Protocol):
@@ -43,6 +49,8 @@ class DummySlot:
         return hidden
 
     def step(self, token_id, extra_embedding):
+        import torch
+
         self.position += 1
         level = ((token_id % 31) + self.position % 17) / 48
         hidden = torch.full((self.config.hidden_size,), level, dtype=torch.float32)
@@ -51,6 +59,8 @@ class DummySlot:
         return hidden
 
     def logits(self, hidden):
+        import torch
+
         values = torch.full((self.config.lm["vocab_size"],), -100.0)
         cycle = [*self.words, self.config.pad_token_id, self.config.eop_token_id]
         values[cycle[self.position % len(cycle)]] = 100.0
@@ -74,6 +84,9 @@ class BasaltEngine:
 
     A frame refused by the process resets its position to zero. Process loss is permanent."""
 
+    LOAD_TIMEOUT = 180
+    FRAME_TIMEOUT = 10
+
     def __init__(self, binary, pack, max_context=8192, vram_reserve_mib=None, on_spawn=None):
         """on_spawn(engine) runs before the greeting so callers can kill a stalled load."""
         command = [str(binary), "--model", str(pack), "--max-context", str(max_context)]
@@ -81,16 +94,39 @@ class BasaltEngine:
             command += ["--vram-reserve-mib", str(vram_reserve_mib)]
         self.dead = False
         self.position = 0
-        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self.proc = lifeline.popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         try:
             if on_spawn is not None:
                 on_spawn(self)
-            if self._read(4) != b"HARU":
-                raise EngineError("basalt-haru: unexpected greeting")
-            self.hidden_size, self.vocab, self.pad, self.eop, self.max_context = struct.unpack("<5i", self._read(20))
+            with self._deadline(self.LOAD_TIMEOUT):
+                if self._read(4) != b"HARU":
+                    raise EngineError("basalt-haru: unexpected greeting")
+                self.hidden_size, self.vocab, self.pad, self.eop, self.max_context = struct.unpack("<5i", self._read(20))
         except BaseException:
             self.kill()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
             raise
+
+    @contextmanager
+    def _deadline(self, seconds):
+        expired = False
+
+        def expire():
+            nonlocal expired
+            expired = True
+            self.kill()
+
+        timer = Timer(seconds, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+            timer.join()
+            if expired:
+                raise EngineError(f"basalt-haru: pipe deadline exceeded ({seconds} s)")
 
     @property
     def alive(self):
@@ -132,8 +168,9 @@ class BasaltEngine:
     def reset(self):
         if not self.alive:
             raise self._lost("the process is gone")
-        self._write(b"R")
-        self._status()
+        with self._deadline(self.FRAME_TIMEOUT):
+            self._write(b"R")
+            self._status()
         self.position = 0
 
     def frame(self, tokens, extra=None, want_logits=True):
@@ -157,24 +194,27 @@ class BasaltEngine:
                 raise ValueError(f"expected extra rows [{n}, {self.hidden_size}]")
             parts += [b"\x01", extra.tobytes()]
         parts.append(b"\x01" if want_logits else b"\x00")
-        self._write(b"".join(parts))
-        self._status()
-        self.position += n
-        hidden = np.frombuffer(self._read(4 * self.hidden_size), "<f4").copy()
-        control = np.frombuffer(self._read(8), "<f4").copy()
-        logits = np.frombuffer(self._read(4 * self.vocab), "<f4").copy() if want_logits else None
+        with self._deadline(self.FRAME_TIMEOUT if n == 1 else self.LOAD_TIMEOUT):
+            self._write(b"".join(parts))
+            self._status()
+            self.position += n
+            hidden = np.frombuffer(self._read(4 * self.hidden_size), "<f4").copy()
+            control = np.frombuffer(self._read(8), "<f4").copy()
+            logits = np.frombuffer(self._read(4 * self.vocab), "<f4").copy() if want_logits else None
         return hidden, control, logits
 
     def close(self, timeout=30):
         """Wait up to `timeout` seconds for a graceful exit before killing the process."""
         if self.proc.poll() is None and not self.dead:
             try:
-                self.proc.stdin.write(b"Q")
-                self.proc.stdin.close()
-                self.proc.wait(timeout=timeout)
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+                with self._deadline(timeout):
+                    self.proc.stdin.write(b"Q")
+                    self.proc.wait(timeout=timeout)
+            except (OSError, ValueError, EngineError, subprocess.TimeoutExpired):
                 pass
         self.kill()
+        self.proc.stdin.close()
+        self.proc.stdout.close()
 
     def kill(self):
         """Safe from any thread. A pending reply read will fail."""
@@ -199,10 +239,14 @@ class BasaltSlot:
         return self.engine.max_context - self.engine.position
 
     def _run(self, tokens, extra):
+        import torch
+
         hidden, _, self.last_logits = self.engine.frame(tokens, extra)
         return torch.from_numpy(hidden)
 
     def prefill(self, rows):
+        import torch
+
         tokens, extras, any_extra = [], [], False
         for token_id, extra in rows:
             tokens.append(int(token_id))
@@ -219,12 +263,16 @@ class BasaltSlot:
         return self._run(tokens, rows_extra)
 
     def step(self, token_id, extra_embedding):
+        import torch
+
         extra = None
         if extra_embedding is not None:
             extra = torch.as_tensor(extra_embedding, dtype=torch.float32).cpu().numpy()[None]
         return self._run([int(token_id)], extra)
 
     def logits(self, hidden):
+        import torch
+
         if self.last_logits is None:
             raise RuntimeError("no position has been computed")
         return torch.from_numpy(self.last_logits.copy())

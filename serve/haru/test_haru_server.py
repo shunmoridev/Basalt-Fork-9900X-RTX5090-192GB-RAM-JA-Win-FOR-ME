@@ -2,12 +2,15 @@
 Real frames also require HARU_PACK, HARU_AUDIO_WEIGHTS and basalt-haru (HARU_ENGINE_BIN or bin/)."""
 import asyncio
 import io
+import json
 import os
 import sys
 import wave
 from collections import defaultdict
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -156,6 +159,109 @@ async def exercise(samples):
                     print(name, "ms mean/p95", np.mean(times), np.percentile(times, 95))
                 assert 7.1 < hz < 7.9
                 assert np.percentile(jitter, 95) < 85
+
+
+def test_incomplete_microphone_frames_release_slot(monkeypatch):
+    import haru_server
+
+    torch.set_num_threads(1)
+    monkeypatch.setattr(haru_server, "CLIENT_SILENCE_SECONDS", 0.25)
+
+    async def run():
+        backend = Backend(RELEASE, device="cpu")
+        async with TestServer(application(backend, seed=7)) as server:
+            async with aiohttp.ClientSession(server.make_url("/"), raise_for_status=True) as client:
+                async with asyncio.timeout(15):
+                    while not backend.ready():
+                        await asyncio.sleep(0.02)
+                    async with client.post("/api/reference_audio", data=voice()) as reply:
+                        ref = (await reply.json())["id"]
+                    async with client.post("/api/session", json={"system_prompt": "Hello", "reference_audio_id": ref}) as reply:
+                        session = (await reply.json())["id"]
+                    async with client.ws_connect("/api/chat", params={"session_id": session}) as first:
+                        assert await first.receive_bytes() == b"\x00"
+                        async with client.ws_connect("/api/chat", params={"session_id": session}) as second:
+                            async def trickle():
+                                while not first.closed:
+                                    await first.send_bytes(b"\x01")
+                                    await asyncio.sleep(0.02)
+
+                            sender = asyncio.create_task(trickle())
+                            try:
+                                assert await second.receive_bytes(timeout=3) == b"\x00"
+                            finally:
+                                sender.cancel()
+                                await asyncio.gather(sender, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_shutdown_before_child_registration():
+    backend = Backend(RELEASE)
+    child = Mock()
+    try:
+        backend.stop()
+        with pytest.raises(RuntimeError, match="stopping"):
+            backend._register(child)
+        child.kill.assert_called_once_with()
+    finally:
+        backend.shutdown()
+
+
+def test_invalid_tokenizer_before_models(tmp_path, monkeypatch):
+    import haru_server
+
+    (tmp_path / "config.json").write_bytes((Path(RELEASE) / "config.json").read_bytes())
+    (tmp_path / "tokenizer.json").write_text("{")
+    engine = Mock()
+    monkeypatch.setattr(haru_server, "BasaltEngine", engine)
+    backend = Backend(tmp_path, audio_weights="unused", pack="unused")
+    try:
+        with pytest.raises(Exception, match="EOF"):
+            backend._load()
+        engine.assert_not_called()
+        assert backend.real_audio is None
+        assert not backend.ready()
+    finally:
+        backend.shutdown()
+
+
+def test_indexed_audio_weights(tmp_path, monkeypatch):
+    import haru_audio
+    from safetensors.torch import save_file
+
+    class Parts(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.register_buffer("latent_scale", torch.zeros(()))
+            self.register_buffer("latent_bias", torch.zeros(()))
+
+    monkeypatch.setattr(haru_audio, "AudioWeights", Parts)
+    monkeypatch.setattr(haru_audio, "AudioSession", lambda parts, seed: parts)
+    index = {"latent_scale": "scale.safetensors", "latent_bias": "bias.safetensors",
+             "lm.unused": "unopened.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    save_file({"latent_scale": torch.tensor(2.0), "lm.extra": torch.ones(1)}, tmp_path / index["latent_scale"])
+    save_file({"latent_bias": torch.tensor(0.5)}, tmp_path / index["latent_bias"])
+    parts = haru_audio.load(tmp_path, Path(RELEASE) / "config.json")
+    assert parts.latent_scale.item() == 2.0 and parts.latent_bias.item() == 0.5
+
+
+def test_real_prompt_embeddings():
+    weights = os.environ.get("HARU_AUDIO_WEIGHTS")
+    if not weights:
+        pytest.skip("HARU_AUDIO_WEIGHTS is not set")
+    import haru_audio
+
+    audio = haru_audio.load(weights, Path(RELEASE) / "config.json", device="cuda" if torch.cuda.is_available() else "cpu")
+    generator = torch.Generator().manual_seed(13)
+    model, user = torch.randn(2, 8, 64, generator=generator).to(audio.device)
+    model_mask = torch.tensor([False, True, True, False, True, False, True, True])
+    user_mask = torch.tensor([False, False, True, True, False, True, True, False])
+    prompt = SimpleNamespace(model_latents=model, user_latents=user)
+    expected = [audio.audio_embedding(m if hm else None, u if hu else None)
+                for m, u, hm, hu in zip(model, user, model_mask, user_mask) if hm or hu]
+    torch.testing.assert_close(audio.prompt_embeddings(prompt, model_mask, user_mask), torch.stack(expected), rtol=0, atol=0)
 
 
 def test_real_frames():

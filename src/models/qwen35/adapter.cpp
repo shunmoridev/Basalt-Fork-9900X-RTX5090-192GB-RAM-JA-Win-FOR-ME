@@ -281,7 +281,10 @@ private:
         }
         // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
         if (!moe_ && split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
-        if (moe_ && !plan_experts(req, g, o, want_mtp, err)) return false;
+        bool all_qat = moe_ && (!want_mtp || gg.find("mtp.exp_act_gu.scale"));
+        for (int il = 0; all_qat && il < g.n_layers; ++il)
+            all_qat = gg.find("blk." + std::to_string(il) + ".exp_act_gu.scale") != nullptr;
+        if (moe_ && !plan_experts(req, g, o, want_mtp, all_qat, err)) return false;
         o.expert_tier = tier_.get();
         dense::Weights w;
         const int H = g.n_embd;
@@ -425,7 +428,7 @@ private:
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
-                                (moe_ && !tier_ ? dense::moe_scratch_bytes(g, o.sessions, false) : 0) +
+                                (moe_ && !tier_ ? dense::moe_scratch_bytes(g, o.sessions, false, all_qat) : 0) +
                                 (moe_ || req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -672,7 +675,8 @@ private:
     }
 
     // MTP experts always stay on the main card.
-    bool plan_experts(const model::LoadRequest& req, const dense::Geometry& g, const dense::Options& o, bool mtp, std::string& err) {
+    bool plan_experts(const model::LoadRequest& req, const dense::Geometry& g, const dense::Options& o, bool mtp, bool all_qat,
+                      std::string& err) {
         const std::string& path = req.paths.front();
         core::ModelFile file;
         core::ModelSources srcs;
@@ -691,7 +695,7 @@ private:
         const uint64_t state = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, 0);
         const uint64_t workspace = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
         // Match plan_load's admission budget, including its 512 MiB margin.
-        const uint64_t budget = state * (o.kv_pool ? 1 : o.sessions) + workspace + dense::moe_scratch_bytes(g, o.sessions, false) +
+        const uint64_t budget = state * (o.kv_pool ? 1 : o.sessions) + workspace + dense::moe_scratch_bytes(g, o.sessions, false, all_qat) +
                                 ((uint64_t) vram_reserve(req).mib << 20) + (512ull << 20);
         if (main_bytes + mtp_bytes + budget > free_b || req.gpus.cards.size() > 1 ||
             req.diag_tier_vram >= 0 || req.expert_cache > 0 || req.diag_tier_ram >= 0) {

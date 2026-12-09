@@ -23,7 +23,10 @@ The `gguf` section of the Basalt pack holds these entries in addition to the nor
 
 The ordinary output head uses the Qwen converter's FP8 row scales by default. Metadata keys `haru.pad_token_id`, `haru.eop_token_id` and `haru.eos_token_id` come from the model config. Speech PAD/EOP are 248076/248071 and LM EOS is 248044. The tokenizer labels `<|endoftext|>` and `<|im_end|>` map to 248044 and 248046 respectively. Speech callers should use the model IDs.
 
-The Python audio sidecar reads `head.*` and `codec.*` directly from its safetensors artifact (or the source shards). It owns MeanFlow and the streaming codec. These weights occupy 2,419,976,706 bytes in the release and the converter omits them from the pack. The supplied `haru-audio-parts.safetensors` already contains both, plus the projectors and latent buffers. The converter produces only the Basalt pack. The preview has no vision or MTP weights.
+The Python audio sidecar reads the codec, MeanFlow head, both projectors and latent buffers. Pass the release directory
+(containing `model.safetensors.index.json` and its shards) to `--audio-weights`, or pass a safetensors file containing
+exactly those weights under their release names. The converter omits `head.*` and `codec.*` (2,419,976,706 bytes)
+from the pack. The converter produces only the Basalt pack. The preview has no vision or MTP weights.
 
 ## NVFP4 expert bytes
 

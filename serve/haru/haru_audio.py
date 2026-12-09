@@ -1,12 +1,16 @@
 """Haru's audio side for serve/haru: the streaming codec, the audio projectors and the MeanFlow head, on the CPU or a
 GPU. One AudioSession per conversation; vectors go in and come out as CPU float32 tensors."""
+import json
 import os
 import sys
+from collections import defaultdict
+from pathlib import Path
 
 if os.environ.get("HARU_SRC"):   # the official Haru package (github.com/higurashi-ai/Haru, haru/) when not installed
     sys.path.insert(0, os.environ["HARU_SRC"])
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file
 from transformers.initialization import no_init_weights
 
@@ -33,13 +37,25 @@ class AudioWeights(torch.nn.Module):
 
 
 def load(weights, config, dtype=torch.bfloat16, device="cpu", seed=None):
-    """`weights`: a safetensors file with the codec.*, head.*, *_audio_proj.* and latent_* tensors (the release's own
-    names); `config`: the release's config.json."""
+    """Load an audio-only safetensors file or the indexed shards in a Haru release directory."""
     if dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("expected float32 or bfloat16")
     with torch.device("cpu"), no_init_weights():
         parts = AudioWeights(HaruConfig.from_file(config))
-    parts.load_state_dict(load_file(str(weights), device="cpu"), strict=True, assign=True)
+    weights = Path(weights)
+    if weights.is_dir():
+        with (weights / "model.safetensors.index.json").open(encoding="utf-8") as index:
+            weight_map = json.load(index)["weight_map"]
+        shards = defaultdict(list)
+        for name in parts.state_dict():
+            shards[weight_map[name]].append(name)
+        state = {}
+        for shard, names in shards.items():
+            with safe_open(weights / shard, framework="pt", device="cpu") as tensors:
+                state.update((name, tensors.get_tensor(name)) for name in names)
+    else:
+        state = load_file(str(weights), device="cpu")
+    parts.load_state_dict(state, strict=True, assign=True)
     parts.to(device=device, dtype=dtype).eval().requires_grad_(False)
     return AudioSession(parts, seed)
 
@@ -82,6 +98,21 @@ class AudioSession:
                 normalized = parts.scale_latents(self.vector(raw, 64)).to(self.dtype)
                 row += proj(normalized[None])[0].float()
         return row.cpu()
+
+    @torch.no_grad()
+    def prompt_embeddings(self, prompt, model_mask, user_mask):
+        parts = self.parts
+        active = model_mask | user_mask
+        rows = torch.zeros((int(active.sum()), parts.config.hidden_size), device=self.device, dtype=torch.float32)
+        for latents, mask, proj in ((prompt.model_latents, model_mask, parts.model_audio_proj),
+                                    (prompt.user_latents, user_mask, parts.user_audio_proj)):
+            indices = mask.nonzero().flatten()
+            if len(indices):
+                raw = latents.index_select(0, indices.to(self.device))
+                projected = proj(parts.scale_latents(raw).to(self.dtype)).float()
+                dest = mask[active].nonzero().flatten().to(self.device)
+                rows[dest] += projected
+        return rows.cpu()
 
     @torch.no_grad()
     def head_sample(self, hidden, guidance=1.5, noise=None):

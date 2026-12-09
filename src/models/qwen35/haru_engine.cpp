@@ -15,9 +15,11 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "models/qwen35/adapter.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -30,6 +32,15 @@ std::FILE* g_out = nullptr;
 constexpr int32_t kMaxRows = 1 << 20;
 
 bool read_all(void* p, size_t n) { return n == 0 || std::fread(p, 1, n, stdin) == n; }
+bool drain(size_t n) {
+    char buffer[8192];
+    while (n) {
+        const size_t chunk = std::min(n, sizeof buffer);
+        if (!read_all(buffer, chunk)) return false;
+        n -= chunk;
+    }
+    return true;
+}
 void write_all(const void* p, size_t n) {
     if (n && std::fwrite(p, 1, n, g_out) != n) std::exit(3);
 }
@@ -97,8 +108,11 @@ int main(int argc, char** argv) {
     }
     const auto adapter = models::qwen35::make_moe_adapter();
     model::Started start;
-    if (model::Result r = adapter->start(req, start); !r.ok()) {
-        log::error("basalt-haru", "%s", r.message.c_str());
+    platform::start_memory_watchdog(1ull << 30);
+    const model::Result loaded = adapter->start(req, start);
+    platform::stop_memory_watchdog();
+    if (!loaded.ok()) {
+        log::error("basalt-haru", "%s", loaded.message.c_str());
         return 1;
     }
     auto& slot = *start.sessions.at(0);
@@ -131,16 +145,19 @@ int main(int argc, char** argv) {
             log::error("basalt-haru", "a frame of %d rows", (int) n);
             return 5;
         }
-        tokens.resize((size_t) n);
-        if (!read_all(tokens.data(), (size_t) n * 4) || !get(has_extra)) return 5;
-        extra.resize(has_extra ? (size_t) n * H : 0);
-        if (!read_all(extra.data(), extra.size() * 4) || !get(want_logits)) return 5;
-        if (pos + n > max_context) {   // Consume the full frame before refusal to preserve framing.
+        if (pos + n > max_context) {
+            if (!drain((size_t) n * sizeof(int32_t)) || !get(has_extra)) return 5;
+            if (has_extra && !drain((size_t) n * H * sizeof(float))) return 5;
+            if (!get(want_logits)) return 5;
             const std::string why = "the frame passes the context: " + std::to_string(pos + n) + " of " + std::to_string(max_context) + " positions";
             pos = 0;
             refuse(why);
             continue;
         }
+        tokens.resize((size_t) n);
+        if (!read_all(tokens.data(), (size_t) n * 4) || !get(has_extra)) return 5;
+        extra.resize(has_extra ? (size_t) n * H : 0);
+        if (!read_all(extra.data(), extra.size() * 4) || !get(want_logits)) return 5;
         const model::Result r = slot.embedding_step(pos, tokens, extra, hidden, want_logits ? std::span<float>(logits) : std::span<float>(),
                                                     std::span<const int32_t>(ids, 2), std::span<float>(control, 2));
         if (!r.ok()) {

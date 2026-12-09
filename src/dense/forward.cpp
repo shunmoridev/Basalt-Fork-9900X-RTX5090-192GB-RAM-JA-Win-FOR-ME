@@ -7,7 +7,6 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -378,7 +377,7 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
     // Per-expert NVFP4 scales require one row per token-expert pair, even for prompt chunks using the decode kernels.
     const bool qat = L.act_gu != nullptr;
-    const int tile = qat ? kernels::kPlanMaxPairs / K : kMoeTile;
+    const int tile = moe_tile_rows(K, qat);
     for (int t0 = 0; t0 < T; t0 += tile) {
         const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
@@ -462,7 +461,12 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
             prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
+        try {
+            moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
+        } catch (...) {
+            cudaStreamWaitEvent(s, m.ffn_join, 0);
+            throw;
+        }
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
