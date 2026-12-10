@@ -92,6 +92,12 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_loop_stop(self):
+        self.assertFalse(parse([])[0].loop_stop)
+        self.assertTrue(parse(["--loop-stop"])[0].loop_stop)
+        for value in (False, True):
+            self.assertIs(parse([], {"server": {"loop-stop": value}})[0].loop_stop, value)
+
     def test_blocks(self):
         cfg = load_config_file(conf({"version": 2, "server": {"port": 9000, "lazy": False, "allowed-host": ["a", "b"]},
                                      "engine": {"--kv": "int8", "resident-experts": True, "vision": 2},
