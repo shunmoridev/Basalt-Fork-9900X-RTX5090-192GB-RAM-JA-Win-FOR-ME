@@ -41,4 +41,9 @@ This project is publicly available, but it is developed primarily for my own use
 This fork is distributed under the same MIT License as upstream Basalt.
 The original copyright notice (Copyright (c) 2026 Jesús Gulfo) is kept unchanged in [LICENSE](LICENSE), and third-party notices are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
+The Haru-122B-A10B speech-to-speech support ([serve/haru](serve/haru), [docs/models/haru.md](docs/models/haru.md)) adapts parts of
+[Haru](https://github.com/higurashi-ai/Haru) by Higurashi, licensed under the Apache License 2.0; see the Haru entry in
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). This repository does not include the Haru package, its web client or the model
+weights. They are obtained separately and remain under their own licenses.
+
 **My hardware. My workloads. My rules.**
