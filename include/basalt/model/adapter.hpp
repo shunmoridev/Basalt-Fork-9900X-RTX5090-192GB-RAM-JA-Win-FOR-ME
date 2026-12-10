@@ -339,6 +339,8 @@ public:
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
     /// Request-scoped drafter state. The last accepted pick is available before the target window commits.
+    /// The serve loop's turn between two commands (not at QUIT), on the engine thread with no request running.
+    virtual void between_requests() {}
     virtual void request_drafter_begin() {}
     virtual void request_drafter_end() {}
     virtual void draft_keep_pick(int32_t, bool) {}

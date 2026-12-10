@@ -507,6 +507,11 @@ private:
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);
+    void save_profile_due() {
+        if (!heat.empty() && o.expert_profile_save_min > 0 &&
+            Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
+            save_profile("periodic");
+    }
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
