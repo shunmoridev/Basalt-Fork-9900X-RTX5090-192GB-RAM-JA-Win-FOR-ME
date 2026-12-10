@@ -587,7 +587,8 @@ int QfnEngine::init_tiers() {
     if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor, o.vram_elastic))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
-    if (!o.expert_profile_save.empty() && !all_experts_resident) {
+    // with --vram-elastic a resident start still loses experts to a lend, and the saved ranking decides which stay
+    if (!o.expert_profile_save.empty() && (!all_experts_resident || o.vram_elastic)) {
         if (drive.d.usage.empty() || host_res.empty())
             basalt::log::warn("basalt serve", "--expert-profile-save needs the adaptive tier (--adapt-every and "
                                  "--adapt-swaps above 0) and an expert profile: nothing will be saved");

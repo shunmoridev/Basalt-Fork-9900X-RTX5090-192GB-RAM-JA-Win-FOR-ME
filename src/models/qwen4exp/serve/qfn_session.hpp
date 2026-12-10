@@ -17,6 +17,7 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
+    void between_requests() override { e_.save_profile_due(); }
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
     int prefill_alone_rows() const override { return 0; }   // alone, a read stays one part (its own chunks)

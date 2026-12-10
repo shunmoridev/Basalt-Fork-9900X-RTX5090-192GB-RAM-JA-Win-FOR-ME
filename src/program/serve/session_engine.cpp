@@ -292,7 +292,9 @@ public:
         }
         model_reply(-1, slots, &reply);
     }
-    void between_requests(const std::string&) override {}
+    void between_requests(const std::string& line) override {
+        if (line != "QUIT") session().between_requests();
+    }
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
