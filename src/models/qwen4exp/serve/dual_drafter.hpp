@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/core/draft_cum.hpp"
 #include <algorithm>
 #include <array>
 #include <string_view>
@@ -37,6 +38,38 @@ inline uint8_t classify_dual_token(std::string_view piece) {
     };
     return std::find(std::begin(syntax), std::end(syntax), piece) != std::end(syntax) ? CLASS_CODE_STRUCT : 0;
 }
+
+class DualWindowRule {
+public:
+    void propose(bool block, int64_t pos) {
+        block_ = block;
+        pos_ = pos;
+        proposed = 0;
+    }
+    bool matches(int64_t pos, int rows, bool own) const {
+        return pos_ >= 0 && pos_ == pos && (own || rows == 1) && rows - 1 <= proposed;
+    }
+    int window(const float* chance, int n, int mtp_cap, int block_cap) const {
+        if (pos_ < 0) return 0;
+        basalt::core::DraftRule rule;
+        state().fill(rule);
+        return basalt::core::DraftRuleAdapt::window(rule, chance, std::min(n, proposed), block_ ? block_cap : mtp_cap);
+    }
+    void observe(int rows, int keep, double ms) {
+        auto& adapt = block_ ? block_rule_ : mtp_rule_;
+        adapt.observe(rows - 1, keep - 1);
+        adapt.observe_ms(rows, ms);
+    }
+    void finish() { pos_ = -1; }
+    bool block() const { return block_; }
+    int proposed = 0;
+
+private:
+    const basalt::core::DraftRuleAdapt& state() const { return block_ ? block_rule_ : mtp_rule_; }
+    basalt::core::DraftRuleAdapt mtp_rule_, block_rule_;
+    int64_t pos_ = -1;
+    bool block_ = false;
+};
 
 // Each request starts in MTP. A probe gives DFlash2 time to build an acceptance mean
 // before comparing it with the cheaper MTP windows.

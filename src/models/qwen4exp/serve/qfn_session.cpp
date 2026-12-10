@@ -39,6 +39,7 @@ void QfnSession::reset() {
 void QfnSession::request_drafter_begin() {
     if (!e_.dual_on()) return;
     dual_ = {};
+    if (track_dual_windows()) dual_rule_ = {};
     dual_context_pos_ = 0;
     dual_pick_ = -1;
     dual_draft_next_ = false;
@@ -73,7 +74,35 @@ void QfnSession::commit_dual_context(const int32_t* ids, int n, int64_t pos, boo
     dual_context_pos_ = std::max(dual_context_pos_, pos + n);
 }
 
+void QfnSession::dual_proposed(int64_t pos) {
+    dual_.proposed();
+    if (track_dual_windows()) {
+        dual_rule_.propose(dual_.block(), pos);
+        dual_draft_start_ = Clock::now();
+    }
+}
+
 void QfnSession::dual_verified(int keep, int rows, bool own, const float* confidence, int64_t pos) {
+    if (track_dual_windows()) {
+        const bool matched = dual_rule_.matches(pos, rows, own);
+        if (matched || e_.dual_window_dump_.is_open()) {
+            const auto start = matched ? dual_draft_start_ : dual_verify_start_;
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            if (matched && e_.solo_rule_on_) dual_rule_.observe(rows, keep, ms);
+            auto& dump = e_.dual_window_dump_;
+            if (dump.is_open()) {
+                const char* producer = matched ? (dual_rule_.block() ? "dflash2" : "mtp") : "none";
+                dump << "{\"slot\":" << b_ << ",\"pos\":" << pos << ",\"drafter\":\"" << producer
+                     << "\",\"proposed\":" << (matched ? dual_rule_.proposed : 0) << ",\"verified_rows\":" << rows
+                     << ",\"accepted\":" << (matched ? keep - 1 : 0) << ",\"ms\":" << ms << "}\n";
+                if (!dump.flush()) {
+                    basalt::log::error("basalt serve", "writing --dump-windows failed");
+                    dump.close();
+                }
+            }
+        }
+        dual_rule_.finish();
+    }
     if (rows > 1 && own) dual_cum().observe(confidence, rows - 1, keep - 1);
     if (!e_.o.dual_token_classes.empty()) {
         const bool reply = dual_pick_ >= 0;
@@ -162,6 +191,7 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_) {
+        if (e_.dual_window_dump_.is_open()) dual_verify_start_ = Clock::now();
         const Result result = e_.solo_window(b_, r);
         if (result.ok()) stage_dual_context(r);
         return result;
@@ -332,7 +362,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             if (ci < nfull) {
                 s.since_draft_ = 0;
                 const int32_t anchor = anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1];
-                if (rt.dual_on()) s.dual_.proposed();
+                if (rt.dual_on()) s.dual_proposed(pos[ord[ci]]);
                 if (rt.dual_on() && !s.dual_.block()) {
                     if (mtp_rows == nullptr) mtp_rows = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
                     if (mtp_rows == nullptr) return {Status::Error, err};
@@ -443,7 +473,11 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
 
 // every draft the chain made (a lookup proposal is matched against the first)
 Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
-    if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
+    if (solo_now()) {
+        const Result result = e_.solo_draft_end(ids, conf, max_n, n);
+        if (e_.dual_on() && track_dual_windows()) dual_rule_.proposed = n;
+        return result;
+    }
     if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
         n_dr_ = e_.dflash2.take_batch(take_i_, e_.ver.stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
         take_i_ = -1;
@@ -451,13 +485,20 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
         if (!e_.commit_settle(err)) return {Status::Error, err};
     }
     n = std::min(n_dr_, max_n);
+    if (e_.dual_on() && track_dual_windows()) dual_rule_.proposed = n;
     std::copy(dr_, dr_ + n, ids);
     std::copy(dp_, dp_ + n, conf);
     return {};
 }
 
+int QfnSession::cost_window(const float* chance, int n) const {
+    if (!e_.dual_on() || !e_.solo_rule_on_) return 0;
+    return dual_rule_.window(chance, n, e_.S_mtp, e_.S);
+}
+
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
+    if (const int width = cost_window(chance, n)) return width;
     const bool block = e_.df_on && (!e_.dual_on() || dual_.block());
     const int cap = (block || e_.dm_on) ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);

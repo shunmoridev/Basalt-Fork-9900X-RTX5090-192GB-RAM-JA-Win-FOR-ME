@@ -233,8 +233,8 @@ Result QfnEngine::solo_kept(QfnSession& session, int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
-    if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
+    if (solo_rule_on_ && !dual_on()) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    if (solo_rule_on_ && !dual_on() && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
@@ -268,7 +268,7 @@ Result QfnEngine::solo_draft(QfnSession& session, int32_t anchor, int64_t pos, i
     std::string e;
     solo_n_ = 0;
     if (dm_on) return solo_draft_dmtp(anchor, pos);
-    if (dual_on()) session.dual_.proposed();
+    if (dual_on()) session.dual_proposed(pos);
     if (df_on && (!dual_on() || session.dual_.block())) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
@@ -451,6 +451,7 @@ Result QfnSession::draft_stale(int32_t anchor, int64_t pos, int64_t grounded, in
     if (chain) {
         std::copy_n(conf, n, e_.solo_conf_ + e_.solo_n_);
         e_.solo_n_ += n;
+        if (e_.dual_on() && track_dual_windows()) dual_rule_.proposed += n;
     }
     return {};
 }

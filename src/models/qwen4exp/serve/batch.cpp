@@ -195,6 +195,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         s.r0_ = R;
         s.rows_ = r.n_tokens;
         s.pos0_ = r.pos;
+        if (dual_window_dump_.is_open()) s.dual_verify_start_ = Clock::now();
         s.own_ = r.drawn_drafts;
         s.stage_dual_context(r);
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);

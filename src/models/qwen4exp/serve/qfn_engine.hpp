@@ -634,6 +634,7 @@ private:
     int solo_drawn_n_ = 0;
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
+    std::ofstream dual_window_dump_;
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
     bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)

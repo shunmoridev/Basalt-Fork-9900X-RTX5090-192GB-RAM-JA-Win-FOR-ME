@@ -55,6 +55,17 @@ int QfnEngine::init_slots() {
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
     solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
+    if (!o.dump_windows.empty()) {
+        if (!dual_on()) {
+            basalt::log::error("basalt serve", "--dump-windows requires the dual drafter");
+            return 1;
+        }
+        dual_window_dump_.open(o.dump_windows, std::ios::app);
+        if (!dual_window_dump_) {
+            basalt::log::error("basalt serve", "could not open --dump-windows output");
+            return 1;
+        }
+    }
     solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
     solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
