@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/program/image_loan.hpp"
@@ -10,10 +11,66 @@
 #include "window_rows.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
+#include "../decode/verify/solo_bytes.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include <chrono>
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {
+
+static int64_t oneshot_device_bytes(Context& context) {
+    const auto& o = *context.o;
+    const auto& g = *context.g;
+    const auto& ss = *context.ss;
+    const auto& head = *context.native_head;
+    const int64_t k = ss.k, n = g.n_embd;
+    int64_t bytes = serve::kStartRuntimeBytes + n * sizeof(float) + sizeof(int);
+    if (!o.no_pool) {
+        bytes += basalt::kernels::moe_hit_grouped_scratch_bytes(k, n, basalt::kernels::cpu::FF)
+                 + 8 * k + (n / 32) * 38 + 4 * k * n;
+    }
+    const bool residency = !context.profile->empty() && !o.no_pool && !o.no_capture;
+    if (residency) bytes += (g.n_layers * g.n_expert + 1) * sizeof(int32_t);
+    if (residency && o.max_new > 0) {
+        bytes += basalt::core::Verifier::arena_bytes(*context.wt, g, ss, head.loaded() ? &head : nullptr, o.spec)
+                 + basalt::core::solo_aux_bytes(g, ss, o.spec, context.profile->size(),
+                                               o.route.tail_skip > 0 || o.route.prior > 0)
+                 + serve::solo_graph_bytes(o.spec);
+        if (ss.ple.ready() && basalt::core::exp_flag("ple_dev", 0) != 0) {
+            basalt::kernels::PleHostView view;
+            if (ss.ple.table->host_view(view)) {
+                if (!view.device) bytes += basalt::core::pin_mapping_bytes(view.n_rows * view.row_bytes);
+                if (view.fmt == 1) bytes += (basalt::kernels::PLE_N_HEADS * view.hd + 1021) * sizeof(float);
+            }
+        }
+        if (head.i8() != nullptr) bytes += basalt::kernels::w8a8_scratch_bytes() * (o.mtp.empty() ? 1 : 2);
+        if (!o.mtp.empty()) bytes += serve::kDraftGraphBytes;
+        if (!o.greedy && o.temperature > 0 && basalt::kernels::sampler_list_len(o.top_k, (int) *context.n_vocab)
+                                              > basalt::kernels::kSamplerNarrowMax)
+            bytes += basalt::kernels::sampler_wide_bytes((int) *context.n_vocab);
+    }
+    return bytes;
+}
+
+static int64_t oneshot_prompt_bytes(Context& context, bool own_prompt) {
+    const auto& o = *context.o;
+    const auto& g = *context.g;
+    const auto& ss = *context.ss;
+    const bool residency = !context.profile->empty() && !o.no_pool && !o.no_capture;
+    int64_t bytes = 0;
+    if (o.prefill_chunk > 0 && o.tokens.size() > 1) {
+        const int64_t prompt = (int64_t) o.tokens.size() - 1;
+        const int64_t rows = o.prefill_until > 0 ? std::min(prompt, o.prefill_until) : prompt;
+        const int64_t ceiling = std::max<int64_t>(8192, std::min(o.max_context, o.prefill_auto_max));
+        const int64_t chunk = residency && !own_prompt
+            ? serve_loans::request_chunk(rows, o.prefill_auto ? (ceiling + 255) / 256 * 256 : o.prefill_chunk)
+            : residency && o.prefill_auto ? serve_loans::request_chunk(rows, 1024) : o.prefill_chunk;
+        bytes += basalt::prefill::Prefill::outside_loan_bytes(g, ss, chunk, std::min(rows, chunk), !o.mtp.empty());
+        if (!residency || own_prompt) bytes += basalt::prefill::Prefill::bytes_needed(g, ss, chunk);
+        if (!o.mtp.empty()) bytes += std::min(rows, chunk) * (5 + g.n_head) * sizeof(int32_t);
+    }
+    return bytes;
+}
 
 int cache_size(Context& context) {
     auto& o = *context.o;
@@ -107,20 +164,24 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
-    if (o.expert_cache < 0) {
+    int64_t oneshot_late = 0;
+    size_t free_b = 0, total_b = 0;
+    int64_t prefill_mib = 0, draft_bind = 0, late_b = 0, first_b = 0;
+    const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
+    if (auto_cache || (!o.serve && o.expert_cache > 0)) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
-        if (o.serve) basalt::core::Verifier::prepare_device();   // and the verify windows' kernel tables on this card
-        size_t free_b = 0, total_b = 0;
+        if (o.serve || (!profile.empty() && !o.no_pool && !o.no_capture && o.max_new > 0))
+            basalt::core::Verifier::prepare_device();
         basalt::core::gpu_mem_info(&free_b, &total_b);
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        prefill_mib = (o.serve && o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         // the draft layer's head and logits, and the block drafter's head buffers, are allocated when they bind, after
         // this
         const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
-        const int64_t draft_bind =
+        draft_bind =
             ((!o.mtp.empty() && draft_head.loaded())
                  ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0) +
             ((o.serve && *context.df_on && native_head.loaded())
@@ -130,7 +191,6 @@ int cache_size(Context& context) {
         // allocates, and what the first requests add (`first_b` of it).  A buffer is counted from its shape by the code
         // that allocates it; the CUDA runtime's own memory (graphs, streams, kernel modules) has no shape and is
         // counted as measured (qfn_runtime.hpp).
-        int64_t late_b = 0, first_b = 0;
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         // the verify window's arena as init lays it out for windows of `rows` rows
@@ -156,8 +216,9 @@ int cache_size(Context& context) {
                 first_b += (int64_t) basalt::kernels::sampler_wide_bytes((int) n_vocab);
             }
             if (*context.mtp_on) late_b += (int64_t) serve::kDraftGraphBytes;   // MtpDrafter::prewarm
+        } else {
+            late_b += oneshot_device_bytes(context) + oneshot_prompt_bytes(context, false);
         }
-        const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
             int d0 = 0;
@@ -203,12 +264,13 @@ int cache_size(Context& context) {
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
         // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
-        if (o.serve) {
+        {
             PinFacts pf;
             pf.experts_in_ram = o.resident_cpu_experts;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
             pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
+            if (!auto_cache) pf.cache_room = std::min<uint64_t>(pf.cache_room, o.expert_cache * cache_slot_bytes);
             pf.profile_blobs.reserve(profile.size());
             for (const auto& pr : profile)
                 pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(pr.first));
@@ -222,7 +284,7 @@ int cache_size(Context& context) {
             pf.ram_known = basalt::platform::host_available_memory(hm);
             pf.pinnable = hm.pinnable;
             pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
-            if (o.prompt_cache > 0) {
+            if (o.serve && o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
                 checkpoint_parts(g, ss, stages, bytes, parts);
@@ -237,7 +299,21 @@ int cache_size(Context& context) {
                                                        limit, o.prompt_cache, o.batch);
             }
             const uint64_t pinned = pinned_after_cache(pf).total();
-            if (pinned > 0) {
+            if (!o.serve) {
+                late_b += (int64_t) basalt::core::pin_mapping_bytes(pinned);
+                if (o.prefill_chunk > 0 && o.tokens.size() > 1 && !profile.empty() && !o.no_pool && !o.no_capture) {
+                    // A fixed chunk that cannot borrow its buffers may allocate the entire region.
+                    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - reserve_b - draft_bind - late_b);
+                    const int64_t slots = auto_cache ? std::min<int64_t>(profile.size(), room / cache_slot_bytes)
+                                                     : std::min<int64_t>(profile.size(), o.expert_cache);
+                    const int64_t lend = std::max<int64_t>(0, lend_slots_most(slots, o.prefill_auto ? kPageableLendPct : 100));
+                    const int64_t smallest = *std::min_element(pf.profile_blobs.begin(), pf.profile_blobs.end());
+                    const int64_t chunk = o.prefill_auto ? 256 : o.prefill_chunk;
+                    if (chunk < 256 || lend * ((smallest + 255) / 256 * 256) <
+                                       (int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, chunk))
+                        late_b += std::max<int64_t>(0, oneshot_prompt_bytes(context, true) - oneshot_prompt_bytes(context, false));
+                }
+            } else if (pinned > 0) {
                 void* probe = nullptr;
                 const size_t pb = (size_t) 1 << 30;
                 cudaDeviceSynchronize();
@@ -254,9 +330,13 @@ int cache_size(Context& context) {
         }
         o.first_request_bytes = first_b;
         late_b += first_b;
+        if (!o.serve) oneshot_late = draft_bind + late_b;
+    }
+    if (auto_cache) {
         const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
-        int64_t slots = ((int64_t) free_b - reserve) / blob;
+        int64_t slots = o.serve ? ((int64_t) free_b - reserve) / blob
+                                : (int64_t) basalt::core::cache_room(free_b, o.vram_reserve_mib, oneshot_late) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
@@ -325,7 +405,7 @@ int cache_size(Context& context) {
                          slot_kv_cuda0 == 0 ? "" : (", or a lower --max-running (the slot sessions take " +
                                                     std::to_string(slot_kv_cuda0 >> 20) + " MiB)").c_str());
         }
-    } else if (multi_gpu && o.expert_cache > 0) {
+    } else if (o.serve && multi_gpu && o.expert_cache > 0) {
         // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
@@ -351,7 +431,7 @@ int cache_size(Context& context) {
         basalt::core::gpu_mem_info(&free_b, &total_b);
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
-        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const uint64_t free_room = basalt::core::cache_room(free_b, o.vram_reserve_mib, oneshot_late);
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_bytes(pr.first));
@@ -365,6 +445,11 @@ int cache_size(Context& context) {
         }
         sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
         o.expert_cache = (int) sized_slots.size();
+    }
+    if (!o.serve && !auto_cache && o.expert_cache > 0 && profile.empty()) {
+        const int64_t fit = basalt::core::cache_room(free_b, o.vram_reserve_mib, oneshot_late) / cache_slot_bytes;
+        if (o.expert_cache > fit)
+            return fatal_start_error(basalt::core::exact_slots_refusal(o.expert_cache, fit, "", free_b, o.vram_reserve_mib));
     }
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve
     // mode: anything else keeps the one cudaMalloc, said once.
@@ -442,7 +527,7 @@ int cache_size(Context& context) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             basalt::core::gpu_mem_info(&free_b, &total_b);
-            const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + oneshot_late;
             // Give free-memory accounting time to settle before giving back resident expert slots.
             for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));

@@ -120,6 +120,8 @@ public:
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
+    static uint64_t outside_loan_bytes(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                       int64_t rows, bool mtp);
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
