@@ -599,6 +599,25 @@ The chat encoder in serve/models/qwen4_encoding.py is vendored from the model re
 tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
+Haru (https://github.com/higurashi-ai/Haru, https://huggingface.co/higurashi-ai/Haru-122B-A10B-Preview),
+Apache License 2.0
+By Higurashi and the Haru contributors.
+================================================================================
+
+The Haru-122B-A10B speech server (serve/haru/) adapts the official Haru package (haru/, commit
+91b2450779f1afdf1a877d7e3ff08c519ab50995): Conversation in serve/haru/haru_server.py follows haru/session.py's
+session start, step and frame emission (prompt prefill, the DRY penalty, first-frame masking of PAD/EOP/EOS when
+speak_first is enabled, the codec decode of each sampled latent, and one generator shared by the text sampling, the
+MeanFlow head noise and the user audio encoding), HaruServer extends haru.server.DemoServer, and serve/haru/haru_audio.py assembles the audio side
+from the package's codec, audio projectors and MeanFlow head, with the audio declarations of haru.models.haru.HaruModel. The
+backbone runtime (src/models/qwen35/haru_engine.cpp, the Haru paths in src/models/qwen35/) and the converter's Haru
+checkpoint support (tools/convert/checkpoint_qwen35moe.py) follow the Haru-122B-A10B-Preview model and its NVFP4 release
+as the reference design, not their code. Basalt does not include the Haru package, its web client or the model weights;
+serve/haru imports the package at run time, and those parts carry their own notices (THIRD_PARTY_NOTICES.md in the Haru
+repository: the VibeVoice acoustic tokenizer and the Moshi web client, both MIT). Licensed under the Apache License,
+Version 2.0, reproduced above.
+
+================================================================================
 FFmpeg (https://ffmpeg.org), declarations in include/basalt/vision/ffmpeg_abi.hpp
 ================================================================================
 

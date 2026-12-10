@@ -5,6 +5,9 @@ backbone in a basalt-haru process and the codec, projectors and MeanFlow head in
 
 --release-dir is the release's directory (config.json, tokenizer.json). HARU_SRC names the official Haru package
 directory (github.com/higurashi-ai/Haru, haru/) when it is not installed. See docs/models/haru.md.
+
+Derived from Haru (Apache-2.0, see THIRD_PARTY_LICENSES): Conversation is haru/session.py's session loop changed to
+step the backbone in basalt-haru.
 """
 import os
 import sys

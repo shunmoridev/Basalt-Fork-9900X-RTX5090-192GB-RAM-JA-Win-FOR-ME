@@ -1,5 +1,8 @@
 """Haru's audio side for serve/haru: the streaming codec, the audio projectors and the MeanFlow head, on the CPU or a
-GPU. One AudioSession per conversation; vectors go in and come out as CPU float32 tensors."""
+GPU. One AudioSession per conversation; vectors go in and come out as CPU float32 tensors.
+
+Derived from Haru (Apache-2.0, see THIRD_PARTY_LICENSES): AudioWeights is haru.models.haru.HaruModel's audio
+declarations split out so the audio side loads without the backbone."""
 import json
 import os
 import sys
