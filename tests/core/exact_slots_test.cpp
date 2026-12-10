@@ -25,6 +25,11 @@ int main() {
     check(blobs_within(mixed, 1ull << 40) == 5, "more room than blobs: every blob");
     check(blobs_within({}, 1ull << 20) == 0, "no blobs: no slot");
 
+    const uint64_t free = (700ull << 20) + 8192;
+    check(blobs_within(mixed, basalt::core::cache_room(free, 700, 4608)) == 2, "late buffers leave two padded slots");
+    check(blobs_within(mixed, basalt::core::cache_room(free, 700, 4609)) == 1, "one more late byte costs a slot");
+    check(basalt::core::cache_room(free, 700, 8193) == 0, "late buffers exceeding free room cannot wrap");
+
     // an exact count against the room: the room holds fewer than asked, so the start is refused and the text says why
     const int64_t fit = blobs_within(mixed, 1024 + 2560 + 1024);
     check(fit < 5, "five asked, the room holds fewer: refused, not shrunk");

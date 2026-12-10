@@ -1,6 +1,10 @@
 #include "basalt/core/device_copy.hpp"
 #include "state.hpp"
 #include "layout.hpp"
+#include "ple_warm.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "../../../prefill/mmq/fixup_sizes.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/on_device.hpp"
@@ -75,6 +79,43 @@ void Prefill::set_session(core::SessionState& ss) {
     impl_->warm.stop.store(false, std::memory_order_relaxed);
     impl_->warm.pending = false;
     impl_->ss = &ss;
+}
+
+uint64_t Prefill::outside_loan_bytes(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                    int64_t rows, bool mtp) {
+    sync_dims(g);
+    const auto& plan = mmq_plan();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    std::set<size_t> fixups;
+    for (size_t l = 0; l < plan.layer.size(); ++l) {
+        if (!plan.layer[l]) continue;
+        const int gt = lay.native ? lay.fmt[l].gu_type : 42;
+        const int ut = lay.native ? lay.fmt[l].up_type : 42;
+        const int dt = lay.native ? lay.fmt[l].d_type : 42;
+        mmq::fixup_sizes(gt, 2 * g.n_ff, rows, fixups);
+        mmq::fixup_sizes(gt, g.n_ff, rows, fixups);
+        mmq::fixup_sizes(ut, g.n_ff, rows, fixups);
+        mmq::fixup_sizes(dt, g.n_embd, rows, fixups);
+    }
+    if (mtp) mmq::fixup_sizes(8, g.n_embd, rows * g.hc, fixups);
+    uint64_t scratch = kPleWarmHandleBytes;
+    PleWarmPlan warm;
+    if (ss.ple.ready() && (ss.ple.w.key_bf16 || ss.ple.w.key_native_data) &&
+        ple_warm_plan(rows, g.n_embd, basalt::kernels::ple_hc_dim(), warm))
+        scratch += warm.need_bytes;
+    for (size_t size : fixups) scratch += size;
+    const auto& q = ss.qsa_states[ss.qsa_primary()];
+    if (core::exp_flag("qsa_two_pass_check", 0) && !core::exp_flag("qsa_select_3x", 0) &&
+        g.idx_key_dim == 128 && q.max_cells / g.idx_block >= kernels::two_pass::kMinBlocks) {
+        auto shapes = kernels::qsa_real_shapes();
+        shapes.idx_block = g.idx_block;
+        shapes.idx_top_k = g.idx_top_k;
+        const int64_t cap = kernels::qsa_selection_width(kernels::kTopkMaxCells, shapes);
+        const int64_t sel_rows = std::min<int64_t>(4096, (chunk + 255) / 256 * 256);
+        scratch += sel_rows * (q.max_cells / g.idx_block + 2 + cap) * sizeof(int32_t);
+    }
+    return scratch + sizeof(int32_t) * (chunk + 2 * std::min(chunk, stream_all_min() - 1) * ss.k
+                              + (q.kv_mode == 1 ? q.n_pages : 0));
 }
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,

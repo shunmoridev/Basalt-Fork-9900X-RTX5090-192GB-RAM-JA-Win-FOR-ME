@@ -16,6 +16,15 @@ static void check(bool ok, const char* what) {
 int main() {
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
 
+    PinFacts facts;
+    facts.experts_in_ram = facts.pin = facts.prompt_lends = facts.lend_auto = true;
+    facts.expert_bytes = 2048 * MiB;
+    facts.profile_blobs.assign(2048, MiB);
+    facts.cache_room = basalt::core::cache_room(1900 * MiB, 700, 200 * MiB);
+    const PinBytes one_shot = pinned_after_cache(facts);
+    check(one_shot.checkpoints == 0 && one_shot.experts == (2048 - 128) * MiB,
+          "one-shot maps the missing experts and the loan, leaving 128 slots without a RAM copy");
+
     // the checkpoint pool: one session's 63 MiB part, the solo chain and one batch slot
     const uint64_t demand_blocks = basalt::program::conv_cache::pool_most(1, 1) + 1;
     const CheckpointBlocks cp = checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 1, 1);

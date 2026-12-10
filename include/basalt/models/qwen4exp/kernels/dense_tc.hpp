@@ -58,6 +58,7 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
 /// pack's row-scaled int8 head (codes, then FP32 row scales).
 /// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
 /// buffer the head names); w8a8_head reads that plane.
+size_t w8a8_scratch_bytes();
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);

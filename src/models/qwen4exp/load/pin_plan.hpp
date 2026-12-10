@@ -13,6 +13,7 @@ namespace basalt::models::qwen4exp::generate {
 
 /// The most of the cache's slots an automatic prompt chunk borrows (when its copies run from locked RAM).
 inline constexpr int64_t kMaxLendPct = 90;
+inline constexpr int64_t kPageableLendPct = 85;
 /// The slots a prompt loan always leaves the cache.
 inline constexpr int64_t kLendKeepSlots = 128;
 /// The most slots a prompt chunk borrows from a cache of `slots`, `pct` of them at most (negative: none).

@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "solo_bytes.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
@@ -50,7 +51,23 @@ bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
     return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+uint64_t solo_aux_bytes(const ModelGeometry& g, const SessionState& ss, int rows, size_t slots, bool route_counts) {
+    using namespace basalt::kernels;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    uint64_t bytes = sizeof(CommitCtl) + g.n_layers * 16;
+    if (diagnostics().profile) bytes += (g.n_layers * kSoloProfileStamps + 8) * 8;
+    if (slots >= (size_t) (g.n_layers * g.n_expert) || diagnostics().zero_doorbell) bytes += slots * 8;
+    if (!lay.native || !std::all_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) { return dec_moe_layer_ok(f, false); }))
+        return bytes;
+    const int64_t t = std::min<int64_t>({rows, kVerifyDmMaxRows, kDmCap / ss.k});
+    return bytes + g.n_layers * g.n_expert * 16 + sizeof(DmPlan) + 64
+           + dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff) + (kDmCap + 1) * 4
+           + t * (g.n_embd / 32) * 36 + g.n_layers * 16 + 4 + (g.n_layers + 1) * 4
+           + slots * 8 + (diagnostics().wait_stats ? kDmStatWords * 8 : 0) + (route_counts ? 64 : 0);
+}
+
 bool Verifier::dm_init(std::string& err) {
+    static_assert(kSoloProfileStamps == kProfPer);
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();

@@ -23,6 +23,11 @@ inline int64_t blobs_within(const std::vector<int64_t>& blob_bytes, uint64_t cap
     return n;
 }
 
+inline uint64_t cache_room(uint64_t free_bytes, int reserve_mib, uint64_t late_bytes) {
+    const uint64_t held = ((uint64_t) reserve_mib << 20) + late_bytes;
+    return free_bytes > held ? free_bytes - held : 0;
+}
+
 /// The one-line refusal of an exact count that does not fit: the flag's value, what fits (`per` is " per layer" where
 /// the count is per layer, else empty), the free VRAM and the reserve.
 inline std::string exact_slots_refusal(long long value, long long fit, const char* per, uint64_t free_bytes,

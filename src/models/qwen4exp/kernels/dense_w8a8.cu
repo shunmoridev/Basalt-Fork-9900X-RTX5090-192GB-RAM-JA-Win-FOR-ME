@@ -70,7 +70,7 @@ Plane& scratch_of(const void* key) {
     uint8_t*& p = pl.p;
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
     cudaThreadExchangeStreamCaptureMode(&mode);
-    const bool fail = (!p && cudaMalloc(&p, basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn)) != cudaSuccess);
+    const bool fail = (!p && cudaMalloc(&p, w8a8_scratch_bytes()) != cudaSuccess);
     cudaThreadExchangeStreamCaptureMode(&mode);
     if (fail) {
         basalt::log::error("basalt", "w8a8: scratch allocation failed (%s)", cudaGetErrorString(cudaGetLastError()));
@@ -80,6 +80,8 @@ Plane& scratch_of(const void* key) {
 }
 
 }  // namespace
+
+size_t w8a8_scratch_bytes() { return basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn); }
 
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream) {
     namespace i8 = basalt::prefill::i8;

@@ -2,6 +2,7 @@
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "basalt/prefill/moe_mmq.hpp"
 
+#include "mmq/fixup_sizes.hpp"
 #include "mmq/mmq.cuh"
 #include "mmq/quantize.cuh"
 
@@ -227,6 +228,17 @@ bool fits(int t, int64_t w_rows) {
         }
     }
     return true;
+}
+
+void fixup_sizes(int type, int64_t w_rows, int64_t max_rows, std::set<size_t>& sizes) {
+    const auto& dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    for (int j = 8; j <= 128; j += 8) {
+        const auto c = ggml_cuda_mmq_get_config((ggml_type) type, j, w_rows % 128 != 0);
+        if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c) > dev.smpbo) continue;
+        // A grid of whole tiles needs no fixup. The other grid has one block per planning SM.
+        if (c.stream_k) sizes.insert((size_t) dev.nsm * c.I * c.J * sizeof(float));
+        if (j >= max_rows) break;
+    }
 }
 
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
