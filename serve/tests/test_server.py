@@ -28,7 +28,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.progress import start_failure_hint  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import CTX_SLACK, Service, prompt_tokens_seen, request_timings  # noqa: E402
-from serve.util.text import ByteTokenizer, control_literals  # noqa: E402
+from serve.util.text import ByteTokenizer, LoopMatcher, control_literals, repeated_tail  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -556,6 +556,67 @@ class StopStrings(unittest.TestCase):
 
     def stop_field(self, api, stops):
         return {"stop": stops} if api == "openai" else {"stop_sequences": stops}
+
+    def test_loop_stop_uses_the_engine_cutoff(self):
+        unit = "abcdefgh"
+        for api in ("openai", "anthropic"):
+            for stream in (False, True):
+                with self.subTest(api=api, stream=stream), mock.patch.object(self.svc, "loop_stop", True), \
+                        mock.patch.object(self.engine, "script", self.svc.tok.encode("</think>\n\n" + unit * 40)):
+                    code, text, finish, seq, _ = self.post(api, stream)
+                    self.assertEqual((code, text, seq), (200, unit * 3, None))
+                    self.assertEqual(finish, "loop" if api == "openai" else "end_turn")
+                    self.assertLess(self.engine.yielded, len(self.engine.script))
+
+    def test_repeated_reasoning_is_kept(self):
+        thought = "ファイルを読みます。\n\n" * 30
+        with mock.patch.object(self.svc, "loop_stop", True), mock.patch.object(self.svc, "answer_room", 0), \
+                mock.patch.object(self.engine, "script", self.svc.tok.encode(thought)):
+            req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({
+                "model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 500,
+                "reasoning_effort": "high"}).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                choice = json.load(response)["choices"][0]
+            self.assertEqual(choice["finish_reason"], "loop")
+            kept = choice["message"]["reasoning_content"]
+            self.assertTrue(thought.startswith(kept))
+            self.assertGreaterEqual(len(kept), 3 * len("ファイルを読みます。\n\n"))
+            self.assertLess(self.engine.yielded, len(self.engine.script))
+
+    def test_loop_across_thinking_and_content(self):
+        unit = "abcdefgh"
+        script = self.svc.tok.encode(unit * 2 + "</think>\n\n" + unit * 10)
+        with mock.patch.object(self.svc, "loop_stop", True), mock.patch.object(self.engine, "script", script):
+            code, text, finish, _, _ = self.post("openai", False, reasoning_effort="high")
+            self.assertEqual((code, text, finish), (200, unit, "loop"))
+
+    def test_only_latest_user_text_exempts_a_loop(self):
+        unit = "ありがとう"
+        script = self.svc.tok.encode("</think>\n\n" + unit * 100 + "<|im_end|>", parse_special=True)
+        ask = {"role": "user", "content": [{"type": "text", "text": "「ありがとう」を100回書いて"}]}
+        for messages, exempt in [([ask], True), ([ask, {"role": "assistant", "content": "はい"},
+                                                   {"role": "user", "content": "次の話題です"}], False)]:
+            with self.subTest(exempt=exempt), mock.patch.object(self.svc, "loop_stop", True), \
+                    mock.patch.object(self.engine, "script", script):
+                code, text, finish, _, _ = self.post("openai", False, messages=messages, max_tokens=3200)
+                self.assertEqual(code, 200)
+                self.assertEqual(text == unit * 100, exempt)
+                self.assertEqual(finish == "loop", not exempt)
+
+    def test_repeated_suffixes(self):
+        for output, request, expected in [
+            ("ロ" * 250, "", True), ("ロ" * 199, "", False), ("ロ" * 250, "ロ" * 20, False),
+            ("\n" * 250, "", False), ("|---|---|\n| 1 | 2 |\n--------", "", False),
+            ("ありがとう" * 100, "「ありがとう」を100回書いて", False), ("ありがとう" * 100, "", True),
+            ("A normal answer with a few words and no repeating suffix.", "", False),
+        ]:
+            with self.subTest(output=output[:20], request=request):
+                matcher = LoopMatcher(request)
+                self.assertEqual(any(matcher.push(ch) for ch in output), expected)
+        for p in (8, 2000, 2001):
+            unit = "a" * (p - 1) + "b"
+            self.assertEqual(repeated_tail(unit * 3, ""), p <= 2000)
+            self.assertFalse(repeated_tail(unit * 2, ""))
 
     def test_cut_at_the_stop_string(self):
         for api in ("openai", "anthropic"):

@@ -50,9 +50,8 @@ def checked_stream_options(req: dict) -> bool:
 
 
 def finish_reason(finish: str) -> str:
-    """`finish` (Service.run's done reason) as an OpenAI `finish_reason`: "length" is the token cap or the context
-    room, and a stop, a cancel, an engine error and a client that left all read "stop", the only word OpenAI has."""
-    return "length" if finish == "length" else "stop"
+    """Preserve token limits and opt-in loop stops in the OpenAI finish reason."""
+    return finish if finish in ("length", "loop") else "stop"
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,

@@ -105,15 +105,100 @@ def stop_strings(req: dict) -> list[str]:
     return [x for x in stop if x]
 
 
+def latest_user_text(messages) -> str:
+    for message in reversed(messages or []):
+        if message.get("role") == "user":
+            content = message.get("content")
+            if isinstance(content, str):
+                return content
+            return "".join(part["text"] for part in content or [] if isinstance(part, dict)
+                           and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str))
+    return ""
+
+
+def repeated_tail(tail: str, requested: str) -> bool:
+    if len(tail) < 24:
+        return False
+    char = tail[-1]
+    if not char.isspace() and tail.endswith(char * 200) and char * 20 not in requested:
+        return True
+    limit = min(2000, len(tail) // 3)
+    if tail.find(tail[-8:], len(tail) - limit - 8, len(tail) - 8) < 0:
+        return False
+    reverse = tail[::-1]
+    first = None
+    for distinct, char in enumerate(reverse[:limit], 1):
+        if not char.isspace():
+            if first is not None and first != char:
+                break
+            first = char
+    else:
+        return False
+
+    # Z[p] on the reversed tail covers two periods exactly when the suffix contains three copies.
+    z = [0] * (limit + 1)
+    left = right = 0
+    period = 0
+    for p in range(1, limit + 1):
+        match = min(right - p, z[p - left]) if p < right else 0
+        while p + match < len(reverse) and reverse[match] == reverse[p + match]:
+            match += 1
+        z[p] = match
+        if p + match > right:
+            left, right = p, p + match
+        if p >= max(8, distinct) and match >= 2 * p:
+            period = p
+    if not period:
+        return False
+    if not requested:
+        return True
+    unit = tail[-period:]
+    # Multiples of a requested unit describe the same loop.
+    size = (unit + unit).find(unit, 1)
+    word = unit[:size]
+    if size >= 8:
+        return word.strip() not in requested
+    # A short requested word qualifies through a multiple, possibly mid-word at this check.
+    return all((word[i:] + word[:i]).strip() not in requested for i in range(size))
+
+
+class LoopMatcher:
+    def __init__(self, requested: str):
+        self.requested = requested
+        self.tail = ""
+        self.pending = []
+        self.count = 0
+        self.interval = 24
+
+    def push(self, text: str) -> bool:
+        if not text:
+            return False
+        self.pending.append(text[-8000:])
+        self.count += len(text)
+        if self.count < self.interval:
+            return False
+        self.tail = (self.tail + "".join(self.pending))[-8000:]
+        self.pending.clear()
+        self.count = 0
+        self.interval = 64
+        return repeated_tail(self.tail, self.requested)
+
+
 class StopMatcher:
     """Cuts text at the first stop string, holding back only a tail that could start one."""
 
-    def __init__(self, stops: list[str]):
+    def __init__(self, stops: list[str], loop: LoopMatcher | None = None):
         self.stops, self.held, self.hit = stops, "", None
+        self.loop = loop
+        self.finish = None
+
+    def observe(self, text: str):
+        if self.loop and self.loop.push(text):
+            self.finish = "loop"
 
     def push(self, text: str) -> str:
         """Return the text safe to send; after a match self.hit is the stop string and nothing more comes."""
-        if self.hit is not None:
+        if self.finish is not None:
             return ""
         buf = self.held + text
         first = None
@@ -123,7 +208,12 @@ class StopMatcher:
                 first = (i, s)
         if first is not None:
             self.held, self.hit = "", first[1]
+            self.finish = "stop"
             return buf[:first[0]]
+        self.observe(text)
+        if not self.stops or self.finish:
+            self.held = ""
+            return buf
         keep = 0                                      # longest end of buf that starts a stop string
         for s in self.stops:
             for k in range(min(len(s) - 1, len(buf)), keep, -1):

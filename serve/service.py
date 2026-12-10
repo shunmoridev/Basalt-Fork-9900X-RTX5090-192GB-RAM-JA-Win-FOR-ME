@@ -24,7 +24,7 @@ from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
 from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
-from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
+from serve.util.text import Detokenizer, LoopMatcher, StopMatcher, control_literals, latest_user_text, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
@@ -273,6 +273,7 @@ class Service:
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
+        self.loop_stop = False
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
@@ -1712,16 +1713,17 @@ class Service:
         thinking_n = 0                                 # tokens written while thinking
         answered = False                               # any content or tool event emitted (for block-structured dialects)
         stop_list = stop_strings(sampling)
-        stops = StopMatcher(stop_list) if stop_list else None
+        loop = LoopMatcher(latest_user_text((sampling or {}).get("messages"))) if self.loop_stop else None
+        stops = StopMatcher(stop_list, loop) if stop_list or loop else None
 
         def cut(evs):
-            """The events with the answer text cut at a stop string."""
+            """Apply the request's stop conditions to parsed output in generation order."""
             if stops is None:
                 return evs
             out = []
             for ev in evs:
-                if stops.hit is not None:
-                    break                               # nothing after the stop string
+                if stops.finish:
+                    break
                 if ev.kind == "content":
                     text = stops.push(ev.text or "")
                     if text:
@@ -1730,6 +1732,8 @@ class Service:
                 held = stops.flush()                    # a stop string does not span a tool call or thinking
                 if held:
                     out.append(Event("content", held))
+                if ev.kind == "reasoning":
+                    stops.observe(ev.text or "")
                 out.append(ev)
             return out
         has_grammar = isinstance((sampling or {}).get(GRAMMAR_KEY), dict)
@@ -2004,8 +2008,8 @@ class Service:
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
                                     yield "ping", None
-                                if stops is not None and stops.hit is not None:
-                                    finish = "stop"         # gen.close() below STOPs the engine
+                                if stops is not None and stops.finish:
+                                    finish = stops.finish         # gen.close() below STOPs the engine
                                     break
                                 think_stagnated = ""
                                 if parser.state != "reasoning":
@@ -2240,8 +2244,8 @@ class Service:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
                                 or (thinking and parser.state == "between" and not answered)) else "answering"
-                        if stops is not None and stops.hit is not None:
-                            finish = "stop"
+                        if stops is not None and stops.finish:
+                            finish = stops.finish
                             break
                         base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
                         prompt = prompt + seg + extra
@@ -2354,8 +2358,8 @@ class Service:
             if emb:
                 Path(emb).unlink(missing_ok=True)
         last_evs = cut(parser.finish())
-        if stops is not None and stops.hit is not None and finish == "length":
-            finish = "stop"
+        if stops is not None and stops.finish and finish in ("length", "stop"):
+            finish = stops.finish
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
@@ -2387,7 +2391,8 @@ class Service:
         ids = text
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         stop_list = stop_strings(sampling)
-        stops = StopMatcher(stop_list) if stop_list else None
+        loop = LoopMatcher(text.text if isinstance(text, PromptText) else "") if self.loop_stop else None
+        stops = StopMatcher(stop_list, loop) if stop_list or loop else None
         timings, before, reused0, prompt_ms0 = None, None, None, None
         engine_last0 = getattr(self.engine, "last", None)
         counted_last = engine_last0
@@ -2488,8 +2493,6 @@ class Service:
                                 piece = detok.push(t)
                                 if stops is not None:
                                     piece = stops.push(piece)
-                                    if stops.hit is not None:
-                                        piece = piece or ""
                                 if piece:
                                     self._note_text(n, piece, st, rate, par)
                                     yield "piece", piece
@@ -2503,8 +2506,8 @@ class Service:
                                             and run_last.get("reused") is not None:
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
-                                if stops is not None and stops.hit is not None:
-                                    finish = "stop"         # gen.close() below STOPs the engine
+                                if stops is not None and stops.finish:
+                                    finish = stops.finish         # gen.close() below STOPs the engine
                                     break
                             else:
                                 drained = True

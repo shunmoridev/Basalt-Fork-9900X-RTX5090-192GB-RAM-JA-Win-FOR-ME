@@ -85,6 +85,14 @@ class RawApi(unittest.TestCase):
 
 
 class Completions(RawApi):
+    def test_loop_stop_keeps_the_generated_suffix(self):
+        self.svc.loop_stop = True
+        self.engine.reply = MockEngine(self.tok, "abcdefgh" * 30, max_context=4096)
+        for prompt, reason, copies in (("hello", "loop", 3), ("repeat abcdefgh", "stop", 30)):
+            status, body = self.completion(prompt=prompt, stop="habcdefghx")
+            choice = body["choices"][0]
+            self.assertEqual((status, choice["finish_reason"], choice["text"]), (200, reason, "abcdefgh" * copies))
+
     def test_logit_bias_reaches_the_engine(self):
         for stream in (False, True):
             with self.subTest(stream=stream):

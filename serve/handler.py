@@ -1300,6 +1300,8 @@ def make_handler(target: Service | Router):
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
                                           "reasoning.encrypted_content" in include, rid=self.live.id)
+            if self.svc.loop_stop:
+                req = {**req, "messages": messages}
             return ids, thinking, tools, max_new, asm, req, force
 
         def _request_grammar(self, req) -> dict | None:

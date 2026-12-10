@@ -752,6 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--thinking-max-codeblocks", type=budget_count, default=0, metavar="N",
                     help="end the thinking and let the model answer once it completes N fenced code blocks inside the "
                          "thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)")
+    ap.add_argument("--loop-stop", action="store_true", help="stop a response on exact repeated text")
     ap.add_argument("--force-call-on-reopen", action="store_true", default=False,
                     help="for models that think in blocks: when tools are offered and the model opens a second thinking "
                          "block before saying anything or calling a tool, close it and force a call, as tool_choice "
