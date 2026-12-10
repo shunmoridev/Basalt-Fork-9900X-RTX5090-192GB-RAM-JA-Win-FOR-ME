@@ -606,9 +606,10 @@ By Higurashi and the Haru contributors.
 
 The Haru-122B-A10B speech server (serve/haru/) adapts the official Haru package (haru/, commit
 91b2450779f1afdf1a877d7e3ff08c519ab50995): Conversation in serve/haru/haru_server.py follows haru/session.py's
-session start, step and frame emission (prompt prefill, the DRY penalty and the banned first token, the text sampling,
-the MeanFlow head sample and the codec decode sharing one generator), HaruServer extends haru.server.DemoServer, and
-serve/haru/haru_audio.py assembles the audio side from the package's codec, audio projectors and MeanFlow head. The
+session start, step and frame emission (prompt prefill, the DRY penalty, first-frame masking of PAD/EOP/EOS when
+speak_first is enabled, one generator shared by the text sampling, the MeanFlow head noise and the user audio encoding,
+and the codec decode), HaruServer extends haru.server.DemoServer, and serve/haru/haru_audio.py assembles the audio side
+from the package's codec, audio projectors and MeanFlow head, with the audio declarations of haru.models.haru.HaruModel. The
 backbone runtime (src/models/qwen35/haru_engine.cpp, the Haru paths in src/models/qwen35/) and the converter's Haru
 checkpoint support (tools/convert/checkpoint_qwen35moe.py) follow the Haru-122B-A10B-Preview model and its NVFP4 release
 as the reference design, not their code. Basalt does not include the Haru package, its web client or the model weights;
