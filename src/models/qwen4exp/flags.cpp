@@ -108,6 +108,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
     else if (a == "--ja-anti-cn") o.ja_anti_cn = true;
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+    else if (a == "--dump-windows") o.dump_windows = args.next("--dump-windows");
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
         if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dmtp" && o.drafter != "dual") {

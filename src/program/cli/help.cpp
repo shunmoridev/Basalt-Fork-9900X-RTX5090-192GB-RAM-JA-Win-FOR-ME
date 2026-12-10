@@ -214,6 +214,7 @@ void usage() {
                  "  --trace-gap-ms MS    a decode gap of MS ms or more dumps the flight recorder too, at\n"
                  "                       most once a minute (serve path)\n"
                  "  --decode-timing      decode windows, host phases and adaptive swap bytes (serve path)\n"
+                 "  --dump-windows FILE  append Qwen4 dual window measurements as JSONL\n"
                  "  --draft-log FILE     one line per decode window for draft-policy study\n"
                  "  --reproducible       decisions use fixed costs instead of measured times, so greedy requests replayed\n"
                  "                       one at a time repeat their text and expert placement (benchmarks)\n"

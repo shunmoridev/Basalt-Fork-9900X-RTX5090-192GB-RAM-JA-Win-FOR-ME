@@ -105,4 +105,30 @@ int main() {
     confidence_test.reset_context();
     if (confidence_test.conf_ema() || confidence_test.code_ratio() || confidence_test.kana_ratio() ||
         confidence_test.in_thinking() || confidence_test.in_code_fence()) return 23;
+
+    DualWindowRule rule;
+    const float chances[] = {0.99f, 0.99f, 0.99f, 0.99f};
+    if (rule.window(chances, 4, 3, 5) != 0) return 24;
+    for (int i = 0; i < 12; ++i) {
+        rule.propose(true, i);
+        rule.proposed = 4;
+        if (rule.matches(i + 1, 2, true) || rule.matches(i, 2, false) || rule.matches(i, 6, true)) return 25;
+        const int rows = i % 2 + 1;
+        if (!rule.matches(i, rows, rows > 1)) return 26;
+        rule.observe(rows, 1, rows == 1 ? 1.0 : 10.0);
+        rule.finish();
+        if (rule.matches(i, 1, false)) return 27;
+    }
+    rule.propose(false, 12);
+    rule.proposed = 4;
+    if (rule.window(chances, 4, 3, 5) != 3) return 28;
+    rule.propose(true, 13);
+    rule.proposed = 4;
+    if (rule.window(chances, 4, 3, 5) != 1) return 29;
+    DualWindowRule cold;
+    cold.propose(true, 0);
+    cold.proposed = 4;
+    if (cold.window(chances, 4, 3, 5) != 5) return 30;
+    cold.proposed = 1;
+    if (cold.window(chances, 4, 3, 5) != 2) return 31;
 }

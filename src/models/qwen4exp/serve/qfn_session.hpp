@@ -39,6 +39,7 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int cost_window(const float* chance, int n) const override;
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     void request_drafter_begin() override;
@@ -162,6 +163,10 @@ private:
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
     basalt::core::DraftCumAdapt dual_mtp_cum_{basalt::core::DraftCumTable::Mtp};
     DualDrafter dual_;
+    DualWindowRule dual_rule_;
+    Clock::time_point dual_draft_start_{}, dual_verify_start_{};
+    bool track_dual_windows() const { return e_.solo_rule_on_ || e_.dual_window_dump_.is_open(); }
+    void dual_proposed(int64_t pos);
     int32_t dual_pick_ = -1;
     bool dual_draft_next_ = false;
     basalt::core::DraftCumAdapt& dual_cum() { return dual_.block() ? cum_ : dual_mtp_cum_; }

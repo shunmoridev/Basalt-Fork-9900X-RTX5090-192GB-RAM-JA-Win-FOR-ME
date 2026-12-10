@@ -1423,6 +1423,11 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
+        cost_width_ = 0;
+        if (n_draft_ > 0 && conf_[0] <= 1.5f) {
+            cost_width_ = rt_.session().cost_window(conf_.data(), n_draft_);
+            if (cost_width_ > 0) return (int) std::max<int64_t>(1, std::min<int64_t>(cost_width_, most_rows()));
+        }
         if (chain_drafts_ > 0)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         if (n_draft_ > 0 && conf_[0] > 1.5f)
@@ -1451,7 +1456,7 @@ public:
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-        const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
+        const basalt::spec::DraftPolicy::Pick pk = (is_tree || cost_width_ > 0) ? rt_.policy->choose(T, k, sfx_match)
                                                         : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
@@ -2079,6 +2084,7 @@ private:
     std::vector<float> conf_, window_conf_;
     std::optional<basalt::spec::ThinkShadow> shadow_;
     basalt::spec::SuffixHits suffix_hits_;
+    int cost_width_ = 0;
     int n_draft_ = 0;
     static constexpr int kChainBlock = 7;
     int chain_drafts_ = 0, chain_rows_verified_ = 0;
