@@ -19,14 +19,18 @@ int main() {
     for (const char* miss : {"Latin", "\xed\x95", "\xe3\x81\x82", "\xe8\xa9\x95", "\xf0\x80\x90\x90"})
         if (!check(!standing_ja_token(miss), "allowed script")) return 1;
 
-    enum { open, close, tick, two, fence, word, kana, space, capital, whole, newline, digit, underscore, spaced };
-    grammar::Vocab vocab({"", "", "`", "``", "```", "word", "\xe3\x81\x82", " ", "S", "`abc`", "\n", "2", "_", " timeframe"}, {});
+    enum { open, close, tick, two, fence, word, kana, space, capital, whole, newline, digit, underscore, spaced, quote };
+    grammar::Vocab vocab({"", "", "`", "``", "```", "word", "\xe3\x81\x82", " ", "S", "`abc`", "\n", "2", "_", " timeframe", "\""},
+                         {});
     AnswerBias slot;
     if (!check(!slot.applies(), "disabled")) return 1;
     slot.start(vocab, open, close, std::array<int64_t, 1>{open}, {});
     slot.commit(fence);
     if (!check(!slot.applies(), "thinking ignores fences")) return 1;
     slot.commit(close);
+    if (!check(!slot.applies(), "answer start")) return 1;
+    slot.commit(kana);
+    slot.commit(newline);
     auto other = slot;
     const std::array<int32_t, 3> draft{kana, tick, word};
     if (!check(slot.window_rows(draft.data(), 3) == 2 && slot.applies(), "uncommitted draft boundary")) return 1;
@@ -53,13 +57,14 @@ int main() {
     if (!check(slot.applies(), "split closing fence")) return 1;
     slot.commit(kana);
     slot.commit(whole);
-    if (!check(slot.applies(), "inline span within one token")) return 1;
+    if (!check(!slot.applies(), "inline span within one token")) return 1;
     slot.commit(kana);
     slot.commit(tick);
     slot.commit(word);
     if (!check(!slot.applies(), "inline body")) return 1;
     slot.commit(tick);
-    if (!check(slot.applies(), "inline close")) return 1;
+    if (!check(!slot.applies(), "inline close")) return 1;
+    slot.commit(kana);
     slot.commit(space);
     if (!check(slot.applies(), "space after Japanese")) return 1;
     for (int id : {digit, capital, word, spaced}) {
@@ -72,7 +77,10 @@ int main() {
     }
     slot.commit(spaced);
     slot.commit(underscore);
-    if (!check(slot.applies(), "punctuation after ASCII")) return 1;
+    if (!check(!slot.applies(), "punctuation after ASCII")) return 1;
+    slot.commit(kana);
+    slot.commit(quote);
+    if (!check(!slot.applies(), "ASCII symbol after Japanese")) return 1;
     const std::array<int32_t, 18> tokens{kana, space, spaced, word, digit, kana, open, fence, close, newline,
                                          fence, newline, word, newline, fence, newline, kana, word};
     std::vector<int8_t> endings;
@@ -98,5 +106,6 @@ int main() {
                   std::array<int64_t, 4>{word, close, tick, word});
     if (!check(!resumed.applies(), "resumed code span")) return 1;
     resumed.commit(tick);
+    resumed.commit(kana);
     return check(resumed.applies(), "resumed answer") ? 0 : 1;
 }

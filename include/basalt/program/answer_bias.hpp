@@ -12,14 +12,10 @@ inline bool lowercase_word_token(std::string_view bytes) {
     return !bytes.empty() && std::all_of(bytes.begin(), bytes.end(), [](char c) { return c >= 'a' && c <= 'z'; });
 }
 
-inline bool ascii_alnum(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
-
 inline int8_t answer_word_start(std::string_view token) {
     // Plain tokens leave no pending escape, indentation or delimiter to parse on the next row.
     if (token.empty() || token.find_first_of("\n\r\t\v\f`\\") != token.npos || token.back() == ' ') return -1;
-    return !ascii_alnum(token.back());
+    return static_cast<unsigned char>(token.back()) >= 0x80;
 }
 
 class AnswerBias {
@@ -49,7 +45,7 @@ public:
             delimiter_ = ticks_ = 0;
             indent_ = 0;
             fence_ = closing_line_ = escaped_ = false;
-            word_start_ = true;
+            word_start_ = false;
         } else if (!thinking_ && id >= 0 && (size_t) id < vocab_->size()) {
             if (!ticks_ && !closing_line_ && (size_t) id < word_starts_.size() && word_starts_[id] >= 0) {
                 word_start_ = word_starts_[id] != 0;
@@ -61,7 +57,7 @@ public:
                 if (c == '`' && !escaped_ && !closing_line_) {
                     if (!ticks_) at_margin_ = indent_ <= 3;
                     ++ticks_;
-                    word_start_ = true;
+                    word_start_ = false;
                 } else {
                     if (ticks_) finish_ticks();
                     if (closing_line_) {
@@ -69,7 +65,7 @@ public:
                         if (c != ' ' && c != '\t' && c != '\r') closing_line_ = false;
                     }
                     if (c != ' ' && !(c >= 9 && c <= 13))
-                        word_start_ = !ascii_alnum(c);
+                        word_start_ = c >= 0x80;
                 }
                 if (c == '\n') indent_ = 0;
                 else if (c == ' ' && indent_ < 4) ++indent_;
@@ -113,7 +109,8 @@ private:
     size_t delimiter_ = 0, ticks_ = 0;
     int indent_ = 0;
     bool fence_ = false, closing_line_ = false, at_margin_ = false, escaped_ = false;
-    bool thinking_ = false, word_start_ = true;
+    // Only a word right after non-ASCII text counts: after ASCII symbols it is a path, a command or a tool argument.
+    bool thinking_ = false, word_start_ = false;
 };
 
 }  // namespace basalt::program

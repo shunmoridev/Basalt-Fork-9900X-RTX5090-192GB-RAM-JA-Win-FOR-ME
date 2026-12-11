@@ -144,7 +144,8 @@ Both Japanese guards default to off and require single-GPU serving. Enable both 
 kanji exceptions). Enabling this existing flag now also penalizes Hangul and Cyrillic, including during thinking and code.
 
 `--ja-anti-latin [BIAS]` penalizes tokens made of lowercase ASCII letters, optionally preceded by one space,
-at the start of answer prose or when the previous non-whitespace byte is outside ASCII A-Z, a-z and 0-9.
+when the previous non-whitespace byte is outside ASCII, as right after Japanese text. After ASCII symbols the word is
+a path, a command or a tool argument, so it is left alone.
 At temperature 1 the default -3 multiplies their odds against an unaffected token by about 0.05, so a likely word
 can still win. ASCII word continuations, thinking, backtick code spans and fenced code are exempt.
 The HTTP server skips this guard when the last user text contains no kana or matches a common explicit request for
