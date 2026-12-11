@@ -737,6 +737,10 @@ def _ple_job(args):
     return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
 
 
+SAFETENSORS_ITEMSIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1,
+                        "U64": 8, "U32": 4, "U16": 2, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1}
+
+
 def read_safetensors_header(path):
     """(header, offset of the data) of a safetensors file; refuses a file shorter than its header says."""
     size = os.path.getsize(path)

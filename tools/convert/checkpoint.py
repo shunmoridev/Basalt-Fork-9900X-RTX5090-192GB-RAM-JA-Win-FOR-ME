@@ -80,6 +80,8 @@ class Checkpoint:
                 if k in self.t:
                     raise S.ConvertError(f"{p.name}: duplicate tensor {k}")
                 a, b = v["data_offsets"]
+                if not v["shape"] and b - a != S.SAFETENSORS_ITEMSIZE.get(v["dtype"]):
+                    raise S.ConvertError(f"{p.name}: invalid scalar byte length for {k} ({v['dtype']}, {b - a} bytes)")
                 self.t[k] = (p, base + a, v["dtype"], list(v["shape"]), b - a)
                 if p in self.shards:
                     self.order.append(k)
