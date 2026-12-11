@@ -44,6 +44,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - Kernels are `__device__` stage functions that take their block/warp index as an argument, with thin `__global__` wrappers, so they can be fused into persistent kernels. Never use `cp.async.bulk.shared::cluster`; use `cp.async.bulk.tensor.*.shared::cta` for TMA.
 - Comments are brief and stateless: what the code does and why. No hardware names, measured numbers, dates or history in comments. Those belong in the commit message or the PR.
 - Keep adapted third-party code's license headers intact (ggml/llama.cpp is MIT).
+- A change that ports, adapts or vendors third-party code or a third-party design adds its source, license and how it was taken to `THIRD_PARTY_LICENSES` in the same pull request. A merge from upstream carries over upstream's changes to `THIRD_PARTY_LICENSES`.
 
 ## Commits and pull requests
 
