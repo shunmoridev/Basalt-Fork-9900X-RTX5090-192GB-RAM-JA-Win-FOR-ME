@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +16,8 @@
 #include "basalt/program/think_temperature.hpp"
 
 namespace basalt::program {
+
+namespace grammar { class Vocab; }
 
 enum class SemiLossyScope : uint8_t { All, Code, CodeSafe, CodeTools };
 
@@ -45,6 +48,8 @@ struct CommonOptions {
     float semi_lossy_conf = 0.0f;
     int semi_lossy_max_skip = 0;
     std::vector<float> standing_logit_bias;
+    std::shared_ptr<const grammar::Vocab> answer_bias_vocab;
+    std::vector<float> answer_logit_bias;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
     std::vector<std::string> native_shards;
     int pool_workers = 0;         ///< >0 = the user's worker count; otherwise the start-up pick

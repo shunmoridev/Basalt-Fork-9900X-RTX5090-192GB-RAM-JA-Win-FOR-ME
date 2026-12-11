@@ -58,6 +58,7 @@ struct DmtpConfig {
 
 class DmtpDrafter {
 public:
+    void set_standing_bias(const float* bias) { standing_bias_ = bias; }
     DmtpDrafter() = default;
     ~DmtpDrafter();
     DmtpDrafter(const DmtpDrafter&) = delete;
@@ -127,6 +128,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    const float* standing_bias_ = nullptr;
     struct Mat {
         const uint8_t* w = nullptr;
         const float* scale = nullptr;   // NVFP4: the matrix's FP32 multiplier

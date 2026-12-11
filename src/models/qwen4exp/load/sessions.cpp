@@ -4,6 +4,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
 #include "ja_guard.hpp"
+#include "basalt/program/answer_bias.hpp"
 #include "../serve/dual_drafter.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -532,7 +533,7 @@ int sessions(Context& context) {
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     std::unique_ptr<basalt::core::DeviceArena> standing_draft_bias;
     const bool context_router = o.dual.context && mtp_on && df_on;
-    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn || o.think_shadow_suffix || context_router)) {
+    if (o.serve && (o.grammar || o.think_temperatures.configured() || o.ja_anti_cn || o.ja_anti_latin || o.think_shadow_suffix || context_router)) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
         basalt::program::grammar::PackVocab pv;
@@ -545,7 +546,7 @@ int sessions(Context& context) {
                                                        std::string_view((const char*) tj.data(), tj.size()),
                                                        (size_t) n_vocab, ends, pv, gerr))
             return fatal_start_error("pack tokenizer: " + gerr);
-        if (o.think_temperatures.configured() || o.think_shadow_suffix) {
+        if (o.think_temperatures.configured() || o.think_shadow_suffix || o.ja_anti_latin) {
             if (pv.think_open < 0 || pv.think_close < 0 || pv.think_open == pv.think_close)
                 return fatal_start_error("phase temperatures and thinking shadow need thinking markers in the pack tokenizer");
             o.think_temperatures.open = pv.think_open;
@@ -565,20 +566,31 @@ int sessions(Context& context) {
             o.standing_logit_bias.resize((size_t) n_vocab);
             int penalized = 0;
             for (int32_t i = 0; i < n_vocab; ++i) {
-                if (!non_japanese_kanji(pv.vocab->bytes(i))) continue;
+                if (!standing_ja_token(pv.vocab->bytes(i))) continue;
                 o.standing_logit_bias[(size_t) i] = -8.0f;
                 ++penalized;
             }
-            if (mtp_on || df_on) {
-                const size_t bytes = (size_t) n_vocab * sizeof(float);
-                standing_draft_bias = std::make_unique<basalt::core::DeviceArena>(bytes);
-                auto* bias = static_cast<float*>(standing_draft_bias->alloc(bytes));
-                if (cudaMemcpy(bias, o.standing_logit_bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-                    return fatal_start_error("Japanese logit bias upload failed");
-                mtp.set_standing_bias(bias);
-                dflash2.set_standing_bias(bias);
-            }
             basalt::log::info("basalt sampling", "Japanese guard penalizes %d tokens", penalized);
+        }
+        if (o.ja_anti_latin) {
+            o.answer_bias_vocab = pv.vocab;
+            o.answer_logit_bias.resize((size_t) n_vocab);
+            for (int32_t i = 0; i < n_vocab; ++i)
+                if (basalt::program::unspaced_lowercase(pv.vocab->bytes(i))) o.answer_logit_bias[i] = o.ja_anti_latin;
+        }
+        if ((o.ja_anti_cn || o.ja_anti_latin) && (mtp_on || df_on)) {
+            const size_t bytes = (size_t) n_vocab * sizeof(float);
+            standing_draft_bias = std::make_unique<basalt::core::DeviceArena>(bytes);
+            auto* bias = static_cast<float*>(standing_draft_bias->alloc(bytes));
+            if ((o.ja_anti_cn ? cudaMemcpy(bias, o.standing_logit_bias.data(), bytes, cudaMemcpyHostToDevice)
+                              : cudaMemset(bias, 0, bytes)) != cudaSuccess)
+                return fatal_start_error("Japanese logit bias upload failed");
+            mtp.set_standing_bias(bias);
+            dflash2.set_standing_bias(bias);
+            if (o.ja_anti_latin) {
+                o.draft_bias_buffer = bias;
+                dmtp.set_standing_bias(bias);
+            }
         }
         if (o.grammar) grammar_vocab = std::move(pv);
     }

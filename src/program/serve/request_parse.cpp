@@ -138,6 +138,11 @@ Flow Request::parse() {
                 }
                 if (!valid) { std::printf("ERR invalid %s\n", key.c_str()); return Flow::next; }
             }
+            else if (key == "ja_guard") {
+                const auto value = tok.substr(eq + 1);
+                if (value != "0" && value != "1") { std::printf("ERR sampling ja_guard: 0 or 1\n"); return Flow::next; }
+                req_ja_guard = value == "1";
+            }
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);

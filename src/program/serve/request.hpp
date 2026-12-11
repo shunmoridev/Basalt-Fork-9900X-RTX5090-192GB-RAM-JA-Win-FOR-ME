@@ -63,7 +63,14 @@ protected:
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
+    bool req_ja_guard = true;
+    AnswerBias answer_guard;
+    std::vector<float> guarded_bias;
     const std::vector<float>& logit_bias() const {
+        if (answer_guard.applies()) return guarded_bias;
+        return base_bias();
+    }
+    const std::vector<float>& base_bias() const {
         return req_bias_present ? req_bias : runtime_.o.standing_logit_bias;
     }
     std::string emb_path{};

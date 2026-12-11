@@ -99,6 +99,10 @@ Flow Request::decode_loop(B& b) {
                 }
             }
         }
+        if (answer_guard.enabled() && !first_window) {
+            T = answer_guard.window_rows(window.data() + 1, T - 1);
+            n_neural = std::min(n_neural, T - 1);
+        }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
         if (ppl != nullptr)
@@ -287,6 +291,11 @@ Flow Request::decode_loop(B& b) {
         }
         if (phase_temperature.active() && ppl == nullptr)
             for (int i = e0; i < e0 + rr.emit; ++i) phase_temperature.commit(outv[(size_t) i]);
+        if (answer_guard.enabled()) {
+            const bool before = answer_guard.applies();
+            for (int i = e0; i < e0 + rr.emit; ++i) answer_guard.commit(outv[(size_t) i]);
+            if (before != answer_guard.applies() && b.bind_request_bias() != Flow::proceed) return Flow::error;
+        }
         Host::mark(Host::kCommit);
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
         draft_offered += T - 1 - e0;

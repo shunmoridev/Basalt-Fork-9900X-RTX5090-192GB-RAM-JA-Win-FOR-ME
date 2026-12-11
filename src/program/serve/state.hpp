@@ -26,6 +26,7 @@
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/script_guard.hpp"
+#include "basalt/program/answer_bias.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
@@ -402,6 +403,9 @@ public:
     // ---- the slots: the slots of the batch windows
     struct BSlot {
         basalt::program::ThinkTemperature phase_temperature;
+        AnswerBias answer_guard;
+        std::vector<float> guarded_bias;
+        const std::vector<float>& current_bias() const { return answer_guard.applies() ? guarded_bias : bias; }
         bool active = false, stop = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position

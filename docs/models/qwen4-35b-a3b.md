@@ -137,10 +137,22 @@ the configured context.
 temperature. The prompt's last thinking marker determines the initial phase. A generated marker uses the outgoing
 temperature, and the tokens after it use the incoming temperature. A greedy request ignores both overrides.
 
-`--ja-anti-cn` penalizes tokens containing CJK ideographs outside CP932, with exceptions for Japanese kanji. It applies
-the same standing penalty to the verifier and both draft heads when serving on one GPU.
+Both Japanese guards default to off and require single-GPU serving. Enable both with
+`--ja-anti-cn --ja-anti-latin -3` in the engine arguments, or add `"ja-anti-cn": true, "ja-anti-latin": -3` to the model entry in the server config.
 
-With Hybrid drafting, phase temperatures or the Japanese guard enabled, a shared verifier round containing a sampled
+`--ja-anti-cn` applies a standing -8 logit bias to tokens containing CJK ideographs outside CP932 (with Japanese
+kanji exceptions). Enabling this existing flag now also penalizes Hangul and Cyrillic, including during thinking and code.
+
+`--ja-anti-latin [BIAS]` penalizes lowercase ASCII-only tokens at an unspaced word start in answer prose.
+At temperature 1 the default -3 multiplies their odds against an unaffected token by about 0.05, so a likely word
+can still win. Spaces, ASCII word continuations, thinking, backtick code spans and fenced code are exempt.
+The HTTP server skips this guard when the last user text contains no kana or matches a common explicit request for
+code or another output language. Send `"ja_guard": false` for other such requests. This switch affects only the Latin guard.
+
+With the Latin guard configured, slots take turns on the verifier so each can bind its own bias. A speculative
+window ends at the first emitted token that changes the bias. The next draft and verification use the new bias.
+
+With Hybrid drafting, phase temperatures or `--ja-anti-cn` enabled, a shared verifier round containing a sampled
 request uses one target row per slot. This keeps the sampled round on the draft-off verification shape. An unshared
 slot and rounds with only greedy requests continue to use the selected drafter.
 

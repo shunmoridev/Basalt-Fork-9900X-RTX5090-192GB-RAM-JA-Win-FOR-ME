@@ -752,6 +752,24 @@ class Startup(unittest.TestCase):
         self.assertIn(f"[server] error: model: file not found: {gone} (--model)", r.stderr)
         self.assertNotIn("Errno", r.stderr)
 
+    def test_ja_guard(self):
+        from serve.handler import _ja_guard
+        from serve.util.text import latest_user_text
+        from serve.engine.process import ProcessEngine
+
+        messages = [{"role": "user", "content": "\u304b\u306a"}, {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": [{"type": "text", "text": "English"}]}]
+        for text in (latest_user_text(messages), "", "\u6f22\u5b57", "\u82f1\u8a9e\u3067\u7b54\u3048\u3066",
+                     "\u30b3\u30fc\u30c9\u3092\u66f8\u3044\u3066"):
+            self.assertFalse(_ja_guard({}, text))
+        for text in ("\u3042", "\uff71", "\u30a2"):
+            self.assertTrue(_ja_guard({}, text))
+            self.assertFalse(_ja_guard({"ja_guard": False}, text))
+        with self.assertRaisesRegex(ValueError, "ja_guard"):
+            _ja_guard({"ja_guard": "false"}, "text")
+        self.assertIn(" ja_guard=0", ProcessEngine.sampling_keys({"ja_guard": False}))
+        self.assertNotIn("ja_guard", ProcessEngine.sampling_keys({"ja_guard": True}))
+
     def test_script_filter(self):
         from serve.config import checked_sampling
         from serve.engine.process import ProcessEngine

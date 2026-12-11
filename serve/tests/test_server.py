@@ -1218,6 +1218,28 @@ class SamplingChecked(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"^{key}: expected"):
                 checked_sampling({key: value})
 
+    def test_ja_guard_reaches_the_engine(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "ok", max_context=CTX)
+        httpd = serve(Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")), port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            for path, body, enabled in (
+                ("/v1/chat/completions", {"messages": [{"role": "user", "content": "\u3042"}]}, True),
+                ("/v1/messages", {"messages": [{"role": "user", "content": "\u3042"}], "ja_guard": False}, False),
+                ("/v1/responses", {"input": "English"}, False),
+                ("/v1/completions", {"prompt": "English"}, False),
+            ):
+                with self.subTest(path=path):
+                    data = json.dumps({"model": "basalt", "max_tokens": 4, "max_output_tokens": 4, **body}).encode()
+                    req = urllib.request.Request(base + path, headers={"Content-Type": "application/json"}, data=data)
+                    with urllib.request.urlopen(req, timeout=30) as response:
+                        self.assertEqual(response.status, 200)
+                    self.assertEqual(engine.requests[-1][1]["ja_guard"], enabled)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_a_bad_value_is_a_400_before_the_stream(self):
         tok = ByteTokenizer()
         engine = MockEngine(tok, "ok", max_context=CTX)
