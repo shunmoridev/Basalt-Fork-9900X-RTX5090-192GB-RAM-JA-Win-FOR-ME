@@ -192,7 +192,7 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_) {
         if (e_.dual_window_dump_.is_open()) dual_verify_start_ = Clock::now();
-        const Result result = e_.solo_window(b_, r);
+        const Result result = e_.solo_window(*this, r);
         if (result.ok()) stage_dual_context(r);
         return result;
     }
@@ -292,6 +292,9 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     auto& first = *static_cast<QfnSession*>(peers[0]);
     if (count == 1 && first.solo_now()) return rt.solo_draft(first, anchors[0], pos[0], 1);
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
+    if (rt.o.default_bias_table) {
+        if (auto r = rt.select_draft_bias(first); !r.ok()) return r;
+    }
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
     QfnSession* ss[MR] = {};
     for (int i = 0; i < count; ++i) {
@@ -539,8 +542,34 @@ Result QfnSession::resample_row(int row, const uint32_t* allow_mask, const float
 }
 
 
+Result QfnSession::prepare_answer_bias(const float* base, const float* active) {
+    request_bias_table_ = nullptr;
+    if (!base && !active) return {};
+    const size_t bytes = (size_t) e_.n_vocab * sizeof(float);
+    try {
+        if (!request_bias_storage_)
+            request_bias_storage_ = std::make_unique<basalt::core::DeviceArena>(2 * bytes + 2 * sizeof(float*));
+    } catch (const std::exception& ex) {
+        return {Status::Error, ex.what()};
+    }
+    auto* storage = static_cast<float*>(request_bias_storage_->base());
+    const float* host[] = {base, active};
+    for (int i = 0; i < 2; ++i) {
+        auto* row = storage + i * e_.n_vocab;
+        if (host[i] && cudaMemcpy(row, host[i], bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return {Status::Error, "request bias row upload failed"};
+        request_bias_rows_[i] = host[i] ? row : nullptr;
+    }
+    auto** table = reinterpret_cast<const float**>(storage + 2 * e_.n_vocab);
+    if (cudaMemcpy(table, request_bias_rows_, sizeof(request_bias_rows_), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamSynchronize(nullptr) != cudaSuccess)
+        return {Status::Error, "request bias table upload failed"};
+    request_bias_table_ = table;
+    return {};
+}
+
 Result QfnSession::set_logit_bias(const float* bias) {
-    if (e_.turns || e_.o.draft_bias_buffer) return e_.slot_bias(b_, bias);
+    if (e_.turns) return e_.slot_bias(b_, bias);
     if (solo_now()) return e_.solo_bias(bias);
     if (bias == e_.o.standing_logit_bias.data()) return {};   // every slot already has the same standing bias
     // the verifier's bias is one for every row of a window, so a slot cannot take its own beside the others

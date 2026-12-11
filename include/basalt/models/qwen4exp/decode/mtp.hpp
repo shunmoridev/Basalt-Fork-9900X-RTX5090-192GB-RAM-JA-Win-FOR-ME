@@ -176,6 +176,10 @@ public:
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
+    void set_bias_row(const float** row) { selected_bias_ = row; }
+    bool select_bias_row(const float* const* entry) {
+        return cudaMemcpyAsync(selected_bias_, entry, sizeof(float*), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+    }
     void set_standing_bias(const float* device_bias) { standing_bias_ = device_bias; }
     bool use_store(int id, std::string& err);
     /// Store `id`'s (a slot's) rotary position offset: the rows of the image position table its conversation reads
@@ -395,6 +399,7 @@ private:
     bool lazy_stores_ = false;
     int n_stores_ = 0, cur_ = 0;
     std::vector<int32_t> rope_off_;   ///< per store: the rotary position offset (set_rope_offset)
+    const float** selected_bias_ = nullptr;
     const float* standing_bias_ = nullptr;
     int32_t rope_off() const { return (size_t) cur_ < rope_off_.size() ? rope_off_[(size_t) cur_] : 0; }
     std::vector<int64_t> store_hi_;

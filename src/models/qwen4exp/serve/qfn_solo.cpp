@@ -111,7 +111,8 @@ void QfnEngine::solo_leave(std::string& e) {
     solo_drawn_n_ = 0;
 }
 
-Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
+Result QfnEngine::solo_window(QfnSession& session, const basalt::model::DecodeRequest& r) {
+    const int b = session.slot();
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > ver.solo_max_t()) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
@@ -169,7 +170,9 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-    if ((turns || o.draft_bias_buffer) && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
+    if (o.default_bias_table) {
+        ver.select_logit_bias(session.bias_row());
+    } else if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
         static const std::vector<float> none;
         const std::vector<float>& v = (size_t) b < slot_bias_.size() ? slot_bias_[(size_t) b] : none;
         if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
@@ -262,21 +265,26 @@ Result QfnEngine::solo_kept(QfnSession& session, int keep) {
     return {};
 }
 
-// the draft layer takes the window's rows and drafts on from the last row kept
+Result QfnEngine::select_draft_bias(const QfnSession& session) {
+    if (session.bias_row() != draft_bias_bound_) {
+        // Captured heads keep their selector address. Order the selection on each consuming stream.
+        const auto entry = session.bias_entry();
+        if ((mtp_on && !mtp.select_bias_row(entry)) ||
+            (dm_on && cudaMemcpyAsync(o.dmtp_bias_row, entry, sizeof(float*), cudaMemcpyDeviceToDevice,
+                                      ver.stream()) != cudaSuccess))
+            return {Status::Error, "draft bias row selection failed"};
+        dflash2.set_standing_bias(session.bias_row());
+        draft_bias_bound_ = session.bias_row();
+    }
+    return {};
+}
+
 Result QfnEngine::solo_draft(QfnSession& session, int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
-    if (o.draft_bias_buffer && draft_bias_bound_ != session.slot()) {
-        const auto& bias = slot_bias_.at((size_t) session.slot());
-        const size_t bytes = (size_t) n_vocab * sizeof(float);
-        // Captured draft graphs retain this address. Publish its new contents before either draft stream reads them.
-        const auto stream = ver.stream();
-        const auto status = bias.empty() ? cudaMemsetAsync(o.draft_bias_buffer, 0, bytes, stream)
-                                         : cudaMemcpyAsync(o.draft_bias_buffer, bias.data(), bytes, cudaMemcpyHostToDevice, stream);
-        if (status != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
-            return {Status::Error, "Japanese draft bias upload failed"};
-        draft_bias_bound_ = session.slot();
+    if (o.default_bias_table) {
+        if (auto r = select_draft_bias(session); !r.ok()) return r;
     }
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (dual_on()) session.dual_proposed(pos);
@@ -501,7 +509,6 @@ Result QfnEngine::slot_bias(int b, const float* bias) {
         }
         bias_any_ = true;
     }
-    draft_bias_bound_ = -1;
     bias_bound_ = -2;   // the next window sets its slot's
     return {};
 }

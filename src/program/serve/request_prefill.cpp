@@ -20,7 +20,8 @@ Flow Request::read_prompt() {
         const std::span<const int64_t> all(ids);
         const size_t split = all.size() - (size_t) reply_drawn();
         const auto& markers = runtime_.o.think_temperatures;
-        answer_guard.start(*runtime_.o.answer_bias_vocab, markers.open, markers.close, all.first(split), all.subspan(split));
+        answer_guard.start(*runtime_.o.answer_bias_vocab, markers.open, markers.close, all.first(split), all.subspan(split),
+                           runtime_.o.answer_word_starts);
         guarded_bias = runtime_.o.answer_logit_bias;
         const auto& base = base_bias();
         for (size_t i = 0; i < base.size(); ++i) guarded_bias[i] += base[i];

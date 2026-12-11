@@ -598,7 +598,7 @@ private:
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
-    basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
+    basalt::model::Result solo_window(QfnSession& session, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
     bool solo_enter(int b, int64_t pos);
@@ -616,7 +616,8 @@ private:
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);
-    int draft_bias_bound_ = -1;
+    basalt::model::Result select_draft_bias(const QfnSession& session);
+    const float* draft_bias_bound_ = nullptr;
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias

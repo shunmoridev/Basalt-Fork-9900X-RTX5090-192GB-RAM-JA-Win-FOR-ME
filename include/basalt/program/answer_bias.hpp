@@ -7,16 +7,28 @@
 
 namespace basalt::program {
 
-inline bool unspaced_lowercase(std::string_view bytes) {
+inline bool lowercase_word_token(std::string_view bytes) {
+    if (!bytes.empty() && bytes.front() == ' ') bytes.remove_prefix(1);
     return !bytes.empty() && std::all_of(bytes.begin(), bytes.end(), [](char c) { return c >= 'a' && c <= 'z'; });
+}
+
+inline bool ascii_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+inline int8_t answer_word_start(std::string_view token) {
+    // Plain tokens leave no pending escape, indentation or delimiter to parse on the next row.
+    if (token.empty() || token.find_first_of("\n\r\t\v\f`\\") != token.npos || token.back() == ' ') return -1;
+    return !ascii_alnum(token.back());
 }
 
 class AnswerBias {
 public:
     void start(const grammar::Vocab& vocab, int open, int close, std::span<const int64_t> prompt,
-               std::span<const int64_t> reply) {
+               std::span<const int64_t> reply, std::span<const int8_t> word_starts = {}) {
         *this = {};
         vocab_ = &vocab;
+        word_starts_ = word_starts;
         open_ = open;
         close_ = close;
         for (auto i = prompt.rbegin(); i != prompt.rend(); ++i) {
@@ -39,6 +51,12 @@ public:
             fence_ = closing_line_ = escaped_ = false;
             word_start_ = true;
         } else if (!thinking_ && id >= 0 && (size_t) id < vocab_->size()) {
+            if (!ticks_ && !closing_line_ && (size_t) id < word_starts_.size() && word_starts_[id] >= 0) {
+                word_start_ = word_starts_[id] != 0;
+                indent_ = 4;
+                escaped_ = false;
+                return;
+            }
             for (unsigned char c : vocab_->bytes(id)) {
                 if (c == '`' && !escaped_ && !closing_line_) {
                     if (!ticks_) at_margin_ = indent_ <= 3;
@@ -50,8 +68,8 @@ public:
                         if (c == '\n') { fence_ = false; delimiter_ = 0; }
                         if (c != ' ' && c != '\t' && c != '\r') closing_line_ = false;
                     }
-                    word_start_ = !(c == ' ' || (c >= 9 && c <= 13) || (c >= 'a' && c <= 'z') ||
-                                    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+                    if (c != ' ' && !(c >= 9 && c <= 13))
+                        word_start_ = !ascii_alnum(c);
                 }
                 if (c == '\n') indent_ = 0;
                 else if (c == ' ' && indent_ < 4) ++indent_;
@@ -89,6 +107,7 @@ private:
         }
         ticks_ = 0;
     }
+    std::span<const int8_t> word_starts_;
     const grammar::Vocab* vocab_ = nullptr;
     int open_ = -1, close_ = -1;
     size_t delimiter_ = 0, ticks_ = 0;

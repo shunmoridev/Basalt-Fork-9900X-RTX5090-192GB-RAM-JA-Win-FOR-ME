@@ -114,7 +114,8 @@ template <int TileColumns, int kBlockK>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
     const float* __restrict__ row_scales, const int32_t* __restrict__ row_ids, int valid_rows,
-    uint64_t* __restrict__ partial_keys, int producer_groups, int columns, const float* __restrict__ bias) {
+    uint64_t* __restrict__ partial_keys, int producer_groups, int columns, const float* bias, const float* const* selected) {
+    if (selected) bias = *selected;
     constexpr int kKTiles = kHidden / kBlockK;
     constexpr int kBlockRows = kRowsPerProducer;
     constexpr int kSortItems = 2;
@@ -347,7 +348,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
                                                                          const float* __restrict__ row_scales,
                                                                          const int32_t* __restrict__ row_ids, int valid_rows,
                                                                          uint64_t* __restrict__ partial_keys, int producer_groups,
-                                                                         int columns, const float* __restrict__ bias) {
+                                                                         int columns, const float* bias, const float* const* selected) {
+    if (selected) bias = *selected;
     constexpr int kTileK = kSlicedTileK, kWarps = kSlicedWarps, kRows = kSlicedTileRows;
     constexpr int kBlockK = kSlicedBlockK, kGroups = kHidden / kBlockK, kTileCols = Capacity;
     constexpr int kTokenMmas = kTileCols / 8, kRowTiles = kSlicedRows / kRows, kRowsPerLoaderWarp = kRows / kWarps;
@@ -514,10 +516,10 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
 
 template <int Capacity>
 void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
-                   int rows, uint64_t* partial, int producers, cudaStream_t s, const float* bias) {
+                   int rows, uint64_t* partial, int producers, cudaStream_t s, const float* bias, const float* const* selected) {
     launch_pdl(topk_sliced_kernel<Capacity>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
                reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows,
-               partial, producers, columns, bias);
+               partial, producers, columns, bias, selected);
 }
 
 struct Groups {
@@ -537,7 +539,7 @@ Groups groups_for(int64_t rows, int columns) {
 
 template <int TileColumns, int kBlockK>
 void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
-                int rows, uint64_t* partial, int producers, cudaStream_t s, const float* bias) {
+                int rows, uint64_t* partial, int producers, cudaStream_t s, const float* bias, const float* const* selected) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
     static bool attr = false;
     if (!attr) {
@@ -547,7 +549,7 @@ void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, co
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
     topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
         reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
-        producers, columns, bias);
+        producers, columns, bias, selected);
 }
 
 }  // namespace
@@ -559,7 +561,7 @@ size_t scratch_bytes(int64_t rows, int max_columns) {
 }
 
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream, const float* bias) {
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream, const float* bias, const float* const* selected) {
     const cudaStream_t s = (cudaStream_t) stream;
     for (int first = 0; first < columns; first += kMaxChunk) {
         const int n = columns - first < kMaxChunk ? columns - first : kMaxChunk;
@@ -569,14 +571,14 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
         uint64_t* secondary = merged + (size_t) g.merge * n * kTop;
         const Map map{first, block, per};
         if (sliced(rows, n)) {
-            if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-            else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-            else launch_sliced<24>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-        } else if (n <= 32) launch_mma<32, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-        else if (n <= 64) launch_mma<64, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-        else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-        else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
-        else launch_mma<128, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias);
+            if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+            else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+            else launch_sliced<24>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+        } else if (n <= 32) launch_mma<32, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+        else if (n <= 64) launch_mma<64, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+        else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+        else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
+        else launch_mma<128, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s, bias, selected);
         const uint64_t* final_input = partial;
         int final_groups = g.producer;
         if (g.producer > kMergeFanIn) {

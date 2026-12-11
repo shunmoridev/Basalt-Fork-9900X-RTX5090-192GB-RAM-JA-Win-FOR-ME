@@ -90,7 +90,7 @@ void usage() {
                  "  --top-k N --top-p F --temperature F\n"
                  "  --think-temp F --answer-temp F  Qwen4Exp serving phase temperatures for sampled requests\n"
                  "  --ja-anti-cn         penalize non-CP932 kanji, Hangul and Cyrillic in Qwen4Exp serving\n"
-                 "  --ja-anti-latin [B]  penalize unspaced lowercase words in answer prose (default B: -3)\n"
+                 "  --ja-anti-latin [B]  penalize lowercase English word starts in answer prose (default B: -3)\n"
                  "  --workspace-suffix-dir PATH  --serve: index workspace text for greedy lookup drafts\n"
                  "  --workspace-suffix-mb N      host index budget in MiB (default 32, max 16384)\n"
                  "  --think-shadow-suffix        --serve: look up greedy answer drafts in committed reasoning\n"
