@@ -113,6 +113,12 @@ other slots' work and must not be summed across slots.
 
 `basalt-device` (in the build folder): `--list-devices`, `--link-rates`, `--selftest`.
 
+## Server-side ABBA and long-context recall
+
+`tools/abba.py` compares engine builds or server settings through the server. Each arm is `NAME:exe=ENGINE,args=A;B,rev=LABEL` (any other key is an environment variable). Every round starts a fresh server per arm on `--port` (default 18090, which must be free), alternating the arms' order. It prints the run order, the power limit and each request's median `predicted_per_second` over rounds. Against the first arm it gives Geomean, Peak and Worst. Workloads: `chat`, `long`, `agent` (coding-agent turns over this checkout's files) and `file:PATH` (JSON lines of request bodies). Pin the expert tiers in the config so every arm gets the same placement.
+
+`tools/needle_bench.py` hides a code word at given depths of a long text and asks a running server for it, with thinking off and temperature 0: `--lengths 32k,128k,262k --depths 10,50,90`. The haystack is this checkout's docs and sources, or the text files under `--haystack-dir` (`--lang ja` asks in Japanese). It exits 1 unless every test that ran found the word.
+
 ## Experiment keys (`--exp`)
 
 `--exp NAME=VALUE[,...]` sets experiment switches. They carry no stability promise and go away with their experiment.
