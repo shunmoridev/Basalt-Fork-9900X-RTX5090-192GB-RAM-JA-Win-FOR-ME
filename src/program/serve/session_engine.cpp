@@ -1384,15 +1384,7 @@ public:
         bool ok() const { return true; }
         SessionRequest& q_;
     };
-    Flow bind_request_bias() {
-        const auto& bias = logit_bias();
-        const basalt::model::Result r = rt_.session().set_logit_bias(bias.empty() ? nullptr : bias.data());
-        if (!r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return Flow::next;
-        }
-        return Flow::proceed;
-    }
+    void select_answer_bias(bool active) { rt_.session().select_answer_bias(active); }
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     void decode_state_begin() {
@@ -1990,7 +1982,21 @@ private:
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
         rt_.session().request_drafter_begin();
-        return bind_request_bias();
+        auto& session = rt_.session();
+        basalt::model::Result r;
+        if (runtime_.o.answer_bias_vocab) {
+            r = session.prepare_answer_bias(req_bias_present && !req_bias.empty() ? req_bias.data() : nullptr,
+                                            req_bias_present && !guarded_bias.empty() ? guarded_bias.data() : nullptr);
+            session.select_answer_bias(answer_guard.applies());
+        } else {
+            const auto& bias = logit_bias();
+            r = session.set_logit_bias(bias.empty() ? nullptr : bias.data());
+        }
+        if (!r.ok()) {
+            std::printf("ERR %s\n", r.message.c_str());
+            return Flow::next;
+        }
+        return Flow::proceed;
     }
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);

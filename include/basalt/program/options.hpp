@@ -50,6 +50,7 @@ struct CommonOptions {
     std::vector<float> standing_logit_bias;
     std::shared_ptr<const grammar::Vocab> answer_bias_vocab;
     std::vector<float> answer_logit_bias;
+    std::vector<int8_t> answer_word_starts;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
     std::vector<std::string> native_shards;
     int pool_workers = 0;         ///< >0 = the user's worker count; otherwise the start-up pick

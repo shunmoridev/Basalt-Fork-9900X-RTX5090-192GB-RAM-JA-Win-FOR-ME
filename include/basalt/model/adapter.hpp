@@ -298,6 +298,9 @@ public:
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+    /// Prepare the two host bias rows for this request. Null rows select the model defaults.
+    virtual Result prepare_answer_bias(const float*, const float*) { return {Status::NotImplemented, "answer bias unavailable"}; }
+    virtual void select_answer_bias(bool) {}
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }

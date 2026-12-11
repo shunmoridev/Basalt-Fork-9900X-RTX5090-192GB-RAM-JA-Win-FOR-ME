@@ -575,21 +575,42 @@ int sessions(Context& context) {
         if (o.ja_anti_latin) {
             o.answer_bias_vocab = pv.vocab;
             o.answer_logit_bias.resize((size_t) n_vocab);
-            for (int32_t i = 0; i < n_vocab; ++i)
-                if (basalt::program::unspaced_lowercase(pv.vocab->bytes(i))) o.answer_logit_bias[i] = o.ja_anti_latin;
+            o.answer_word_starts.reserve((size_t) n_vocab);
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                const auto& token = pv.vocab->bytes(i);
+                if (basalt::program::lowercase_word_token(token)) o.answer_logit_bias[i] = o.ja_anti_latin;
+                o.answer_word_starts.push_back(basalt::program::answer_word_start(token));
+            }
         }
-        if ((o.ja_anti_cn || o.ja_anti_latin) && (mtp_on || df_on)) {
+        if (o.ja_anti_latin || (o.ja_anti_cn && (mtp_on || df_on))) {
             const size_t bytes = (size_t) n_vocab * sizeof(float);
-            standing_draft_bias = std::make_unique<basalt::core::DeviceArena>(bytes);
-            auto* bias = static_cast<float*>(standing_draft_bias->alloc(bytes));
-            if ((o.ja_anti_cn ? cudaMemcpy(bias, o.standing_logit_bias.data(), bytes, cudaMemcpyHostToDevice)
-                              : cudaMemset(bias, 0, bytes)) != cudaSuccess)
-                return fatal_start_error("Japanese logit bias upload failed");
-            mtp.set_standing_bias(bias);
-            dflash2.set_standing_bias(bias);
+            const size_t rows = size_t(o.ja_anti_cn) + size_t(o.ja_anti_latin != 0);
+            standing_draft_bias = std::make_unique<basalt::core::DeviceArena>(rows * bytes + (o.ja_anti_latin ? 5 * sizeof(float*) : 0));
+            auto* storage = static_cast<float*>(standing_draft_bias->alloc(rows * bytes));
+            if (o.ja_anti_cn) {
+                if (cudaMemcpy(storage, o.standing_logit_bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fatal_start_error("Japanese logit bias upload failed");
+                o.default_bias_rows[0] = storage;
+                mtp.set_standing_bias(storage);
+                dflash2.set_standing_bias(storage);
+            }
             if (o.ja_anti_latin) {
-                o.draft_bias_buffer = bias;
-                dmtp.set_standing_bias(bias);
+                auto combined = o.answer_logit_bias;
+                for (size_t i = 0; i < o.standing_logit_bias.size(); ++i) combined[i] += o.standing_logit_bias[i];
+                auto* active = storage + (o.ja_anti_cn ? n_vocab : 0);
+                if (cudaMemcpy(active, combined.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fatal_start_error("Japanese answer bias upload failed");
+                o.default_bias_rows[1] = active;
+                auto** table = static_cast<const float**>(standing_draft_bias->alloc(4 * sizeof(float*), alignof(float*)));
+                const float* initial[] = {o.default_bias_rows[0], active, o.default_bias_rows[0], o.default_bias_rows[0]};
+                if (cudaMemcpy(table, initial, sizeof(initial), cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaStreamSynchronize(nullptr) != cudaSuccess)
+                    return fatal_start_error("Japanese bias row setup failed");
+                o.default_bias_table = table;
+                o.mtp_bias_row = table + 2;
+                o.dmtp_bias_row = table + 3;
+                mtp.set_bias_row(o.mtp_bias_row);
+                dmtp.set_bias_row(o.dmtp_bias_row);
             }
         }
         if (o.grammar) grammar_vocab = std::move(pv);

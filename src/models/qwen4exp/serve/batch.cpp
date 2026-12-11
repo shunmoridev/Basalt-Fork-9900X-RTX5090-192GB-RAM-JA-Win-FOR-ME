@@ -165,6 +165,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             basalt::kernels::SamplerParams sp;
             sp.greedy = true;
             if (r.sampling != nullptr) sp = *r.sampling;
+            if (o.default_bias_table) sp.logit_bias = s.bias_row();
             s.last_sp_ = sp;
             sp.n_drawn = 0;
             sp.drafts = nullptr;

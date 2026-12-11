@@ -346,10 +346,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
-    if (answer_bias_before != sl.answer_guard.applies()) {
-        const auto& bias = sl.current_bias();
-        if (auto r = s.set_logit_bias(bias.empty() ? nullptr : bias.data()); !r.ok()) return failed(r.message);
-    }
+    if (answer_bias_before != sl.answer_guard.applies()) s.select_answer_bias(sl.answer_guard.applies());
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
     sl.suffix_hits.workspace += w.suffix_origin == basalt::spec::SuffixOrigin::workspace;

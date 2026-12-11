@@ -325,7 +325,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
             sp.q_p = nullptr;
             sp.q_n = 0;
         }
-        sp.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        if (!logit_bias_host_.empty()) sp.logit_bias = logit_bias_device_;
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (!pen) sp.penalty_last_n = 0;

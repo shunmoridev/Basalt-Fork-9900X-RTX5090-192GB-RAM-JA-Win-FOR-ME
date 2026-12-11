@@ -75,11 +75,13 @@ public:
     basalt::model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
+    basalt::model::Result prepare_answer_bias(const float* base, const float* active) override;
+    void select_answer_bias(bool active) override { answer_bias_index_ = active; }
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
-    bool slot_logit_bias() const override { return e_.turns; }
+    bool slot_logit_bias() const override { return e_.turns || e_.o.default_bias_table; }
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
@@ -152,6 +154,16 @@ protected:
 
 private:
     friend class QfnEngine;
+    std::unique_ptr<basalt::core::DeviceArena> request_bias_storage_;
+    const float* request_bias_rows_[2]{};
+    const float** request_bias_table_ = nullptr;
+    int answer_bias_index_ = 0;
+    const float* bias_row() const {
+        return (request_bias_table_ ? request_bias_rows_ : e_.o.default_bias_rows)[answer_bias_index_];
+    }
+    const float* const* bias_entry() const {
+        return (request_bias_table_ ? request_bias_table_ : e_.o.default_bias_table) + answer_bias_index_;
+    }
     QfnEngine& e_;
     const int b_;
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept

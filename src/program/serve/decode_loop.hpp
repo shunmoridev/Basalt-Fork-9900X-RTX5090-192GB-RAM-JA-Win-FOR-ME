@@ -294,7 +294,7 @@ Flow Request::decode_loop(B& b) {
         if (answer_guard.enabled()) {
             const bool before = answer_guard.applies();
             for (int i = e0; i < e0 + rr.emit; ++i) answer_guard.commit(outv[(size_t) i]);
-            if (before != answer_guard.applies() && b.bind_request_bias() != Flow::proceed) return Flow::error;
+            if (before != answer_guard.applies()) b.select_answer_bias(answer_guard.applies());
         }
         Host::mark(Host::kCommit);
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);

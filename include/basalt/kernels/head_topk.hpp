@@ -25,6 +25,6 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 /// multiple of 128 takes the few-column producers.
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
          const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream,
-         const float* bias = nullptr);
+         const float* bias = nullptr, const float* const* selected = nullptr);
 
 }  // namespace basalt::kernels::head_topk

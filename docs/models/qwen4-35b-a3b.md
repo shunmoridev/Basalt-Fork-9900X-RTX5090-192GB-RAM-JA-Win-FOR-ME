@@ -143,14 +143,16 @@ Both Japanese guards default to off and require single-GPU serving. Enable both 
 `--ja-anti-cn` applies a standing -8 logit bias to tokens containing CJK ideographs outside CP932 (with Japanese
 kanji exceptions). Enabling this existing flag now also penalizes Hangul and Cyrillic, including during thinking and code.
 
-`--ja-anti-latin [BIAS]` penalizes lowercase ASCII-only tokens at an unspaced word start in answer prose.
+`--ja-anti-latin [BIAS]` penalizes tokens made of lowercase ASCII letters, optionally preceded by one space,
+at the start of answer prose or when the previous non-whitespace byte is outside ASCII A-Z, a-z and 0-9.
 At temperature 1 the default -3 multiplies their odds against an unaffected token by about 0.05, so a likely word
-can still win. Spaces, ASCII word continuations, thinking, backtick code spans and fenced code are exempt.
+can still win. ASCII word continuations, thinking, backtick code spans and fenced code are exempt.
 The HTTP server skips this guard when the last user text contains no kana or matches a common explicit request for
 code or another output language. Send `"ja_guard": false` for other such requests. This switch affects only the Latin guard.
 
-With the Latin guard configured, slots take turns on the verifier so each can bind its own bias. A speculative
-window ends at the first emitted token that changes the bias. The next draft and verification use the new bias.
+With the Latin guard configured, multiple slots take turns on the verifier. A single slot uses its usual schedule. A speculative
+window ends at the first token that changes the effective bias. The next draft and verification select the same
+resident bias row. Thinking, code and ASCII continuations share the base row.
 
 With Hybrid drafting, phase temperatures or `--ja-anti-cn` enabled, a shared verifier round containing a sampled
 request uses one target row per slot. This keeps the sampled round on the draft-off verification shape. An unshared

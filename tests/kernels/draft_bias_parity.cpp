@@ -57,9 +57,12 @@ bool check_add(const std::vector<float>& bias, const std::vector<int32_t>& ids, 
     Device<float> dev(input), db(bias);
     Device<int32_t> dm(ids);
     const auto valid = std::count_if(ids.begin(), ids.end(), [](int id) { return id >= 0; });
-    for (bool mapped : {false, true, true, false}) {
+    Device<const float*> selected(std::vector<const float*>{db.p});
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool mapped = mode & 1;
+        const bool indirect = mode & 2;
         const int32_t* map = mapped ? dm.p : nullptr;
-        const auto launch = [&] { add_vocab_bias(dev.p, rows, width, db.p, map, nullptr); };
+        const auto launch = [&] { add_vocab_bias(dev.p, rows, width, indirect ? nullptr : db.p, map, nullptr, indirect ? selected.p : nullptr); };
         check(cudaMemcpy(dev.p, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
         launch();
         check(cudaMemcpy(got.data(), dev.p, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -110,7 +113,12 @@ bool check_head(int n_real, int width, int rows, std::mt19937& rng) {
     Device<int32_t> dm(map);
     Device<uint8_t> scratch(head_topk::scratch_bytes(width, rows));
     std::vector<float> scores((size_t) rows * stride);
-    for (bool guarded : {false, true, true, false}) {
+    Device<const float*> selected(1);
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool guarded = mode & 1;
+        const bool indirect = mode & 2;
+        const float* row_bias = guarded ? db.p : nullptr;
+        check(cudaMemcpy(selected.p, &row_bias, sizeof(row_bias), cudaMemcpyHostToDevice));
         const auto score = [&](int id) { return ref[(size_t) id] + (guarded ? bias[(size_t) id] : 0.0f); };
         std::partial_sort(rank.begin(), rank.begin() + head_topk::kTop, rank.end(), [&](int a, int b) {
             const double sa = score(a), sb = score(b);
@@ -118,7 +126,7 @@ bool check_head(int n_real, int width, int rows, std::mt19937& rng) {
         });
         const auto launch = [&] {
             head_topk::run(dx.p, rows, rows, rows, dw.p, ds.p, dm.p, width, out.p, stride, scratch.p, nullptr,
-                           guarded ? db.p : nullptr);
+                           indirect ? nullptr : row_bias, indirect ? selected.p : nullptr);
         };
         launch();
         check(cudaMemcpy(scores.data(), out.p, scores.size() * sizeof(float), cudaMemcpyDeviceToHost));
