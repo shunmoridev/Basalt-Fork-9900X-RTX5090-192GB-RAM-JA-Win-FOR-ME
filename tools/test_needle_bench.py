@@ -57,6 +57,14 @@ class Needle(unittest.TestCase):
             self.assertAlmostEqual(pos / len(text), depth / 100, delta=0.02)
             self.assertEqual(out.replace("NEEDLE\n", ""), text)
 
+    def test_fit_lands_just_under_the_budget(self):
+        def tokens_of(chars):   # denser text further in, as code follows prose in the haystack
+            return int(chars / 4 if chars < 100_000 else 25_000 + (chars - 100_000) / 3)
+        for budget in (8_000, 120_000, 250_000):
+            chars = nb.fit(tokens_of, budget, 4.0)
+            self.assertLessEqual(tokens_of(chars), budget)
+            self.assertGreaterEqual(tokens_of(chars), budget * 0.97)
+
     def test_lengths(self):
         self.assertEqual([nb.parse_length(x) for x in ("32k", "1m", "4096")], [32768, 1048576, 4096])
 
