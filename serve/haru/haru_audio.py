@@ -20,7 +20,7 @@ from transformers.initialization import no_init_weights
 from haru import prompt
 from haru.config import HaruConfig
 from haru.models.haru import AudioProjector, HaruModel
-from haru.models.meanflow_head import MeanFlowHead
+from haru.models.meanflow_head import MeanFlowHead, ScalarEmbed
 from haru.models.vibevoice_codec import CodecStream, VibeVoiceCodec
 
 
@@ -59,7 +59,11 @@ def load(weights, config, dtype=torch.bfloat16, device="cpu", seed=None):
     else:
         state = load_file(str(weights), device="cpu")
     parts.load_state_dict(state, strict=True, assign=True)
+    # Keep the original sinusoidal frequencies: widening a rounded BF16 table loses phase precision.
+    frequencies = [(m, m.freqs) for m in parts.modules() if isinstance(m, ScalarEmbed)]
     parts.to(device=device, dtype=dtype).eval().requires_grad_(False)
+    for module, freqs in frequencies:
+        module.freqs = freqs.to(device=device)
     return AudioSession(parts, seed)
 
 

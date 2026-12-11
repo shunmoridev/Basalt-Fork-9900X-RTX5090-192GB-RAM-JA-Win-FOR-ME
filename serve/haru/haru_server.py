@@ -21,19 +21,31 @@ if os.environ.get("HARU_SRC"):
 
 import argparse
 import asyncio
+import io
 import logging
+import math
+import statistics
+import subprocess
+import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
+import aiohttp
+import numpy as np
+import sphn
 import torch
 from aiohttp import web
 from tokenizers import Tokenizer
+from haru.audio import trim_silence
 from haru.backends import SessionSettings
 from haru.config import HaruConfig
 from haru.sampling import DryConfig, DryState, StreamDetokenizer, sample_token
-from haru.server import CLIENT_SILENCE_SECONDS, DemoServer, ServerOptions
+from haru.server import (CLIENT_SILENCE_SECONDS, FRAME_SAMPLES, KIND_AUDIO, KIND_HANDSHAKE, KIND_PING, KIND_TEXT,
+                         MAX_STORED, PING_SECONDS, REFERENCE_MAX_SECONDS, REFERENCE_MIN_SECONDS, SAMPLE_RATE,
+                         DemoServer, FrameBuffer, ServerOptions, _error, decode_message, encode_message)
 from haru.session import Frame
 
 from serve.haru.engine import BasaltEngine, BasaltSlot, DummySlot, EngineSlot
@@ -111,29 +123,41 @@ class Conversation:
         self.latent = self.audio.head_sample(hidden, settings.guidance_scale)
         pcm = self.audio.decode(self.latent).numpy()
         frame = Frame(pcm, self.token, text, self.index, perf_counter() - started)
-        self.times.append(frame.seconds * 1000)
-        if len(self.times) == 75:   # 75 frames span 10 s at 133 ms per frame.
-            t = sorted(self.times)
-            logging.getLogger("haru.basalt").info("frames %d-%d: step ms median %.1f p95 %.1f max %.1f", self.index - 74,
-                                                  self.index, t[37], t[71], t[-1])
-            self.times.clear()
         self.index += 1
+        if frame.index == 0:
+            logging.getLogger("haru.basalt").info("frame 0: prompt and first output %.1f ms", frame.seconds * 1000)
+        else:
+            self.times.append(frame.seconds * 1000)
+            if len(self.times) == 75:   # 75 frames span 10 s at 133 ms per frame.
+                self._log_times()
         # Each subsequent frame needs one backbone position.
         remaining = getattr(self.slot, "remaining", None)
         frame.done = self.index >= settings.max_frames or (remaining is not None and remaining < 1)
         return frame
 
+    def _log_times(self):
+        if self.times:
+            times = sorted(self.times)
+            logging.getLogger("haru.basalt").info(
+                "frames %d-%d: step ms median %.1f p95 %.1f max %.1f",
+                self.index - len(times), self.index - 1, statistics.median(times),
+                times[math.ceil(0.95 * len(times)) - 1], times[-1])
+            self.times.clear()
+
     async def close(self):
         if not self.closed:
             self.closed = True
             await self.backend.run(self.slot.close)
+            self._log_times()
 
 
 class Backend:
     """release_dir requires config.json and tokenizer.json. Omitting audio_weights selects FakeAudio, omitting pack selects DummySlot."""
 
+    DEFAULT_VRAM_RESERVE_MIB = 6144
+
     def __init__(self, release_dir, audio_weights=None, pack=None, engine_bin=None, device="cuda", max_context=8192,
-                 vram_reserve_mib=None, slot_factory=None):
+                 vram_reserve_mib=DEFAULT_VRAM_RESERVE_MIB, slot_factory=None):
         self.release_dir = Path(release_dir)
         self.audio_weights, self.pack, self.engine_bin = audio_weights, pack, engine_bin
         self.fake_audio = audio_weights is None
@@ -219,18 +243,160 @@ class Backend:
         self.real_audio = None
 
 
-class HaruServer(DemoServer):
-    async def _converse(self, ws, conversation, first):
-        loop = asyncio.get_running_loop()
-        async with asyncio.timeout(CLIENT_SILENCE_SECONDS) as deadline:
-            class Microphone:
-                async def step(self, pcm):
-                    deadline.reschedule(None)
-                    frame = await conversation.step(pcm)
-                    deadline.reschedule(loop.time() + CLIENT_SILENCE_SECONDS)
-                    return frame
+# One second absorbs short network bursts while keeping replies within a conversational pause.
+MAX_MIC_AGE_SECONDS = 1.0
 
-            return await super()._converse(ws, Microphone(), first)
+# Allow a reference-length margin for silence trimming before applying the stored voice limit.
+MAX_REFERENCE_SAMPLES = int(2 * REFERENCE_MAX_SECONDS * SAMPLE_RATE)
+
+
+class ReferenceTooLong(ValueError):
+    pass
+
+
+def decode_reference(body):
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    try:
+        source = sf.SoundFile(io.BytesIO(body))
+    except sf.LibsndfileError:
+        source = None
+    if source is not None:
+        with source:
+            rate = source.samplerate
+            if source.frames * SAMPLE_RATE > MAX_REFERENCE_SAMPLES * rate:
+                raise ReferenceTooLong
+            if (source.frames + 1) * source.channels <= MAX_REFERENCE_SAMPLES + 1:
+                pcm = source.read(source.frames + 1, dtype="float32", always_2d=True).mean(axis=1)
+                if len(pcm) * SAMPLE_RATE > MAX_REFERENCE_SAMPLES * rate:
+                    raise ReferenceTooLong
+                if rate != SAMPLE_RATE and pcm.size:
+                    divisor = math.gcd(rate, SAMPLE_RATE)
+                    pcm = resample_poly(pcm, SAMPLE_RATE // divisor, rate // divisor)
+                return pcm
+
+    # Bound the normalized decoder output even for containers without a reliable duration.
+    result = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "cache,pipe",
+         "-read_ahead_limit", "-1", "-i", "cache:pipe:0",
+         "-map", "0:a:0", "-af", f"aresample={SAMPLE_RATE},atrim=end_sample={MAX_REFERENCE_SAMPLES + 1}",
+         "-ac", "1", "-f", "s16le", "pipe:1"],
+        input=body, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=60)
+    pcm = np.frombuffer(result.stdout, dtype="<i2")
+    if pcm.size > MAX_REFERENCE_SAMPLES:
+        raise ReferenceTooLong
+    return pcm.astype(np.float32) / 32768.0
+
+
+class HaruServer(DemoServer):
+    async def handle_reference_upload(self, request):
+        body = await request.read()
+        if not body:
+            return _error(400, "empty_upload", "The upload is empty.")
+        try:
+            audio = await asyncio.to_thread(decode_reference, body)
+        except ReferenceTooLong:
+            return _error(413, "audio_too_long", "The decoded reference audio exceeds the sample limit.")
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            return _error(400, "unreadable_audio", "The audio file could not be read.")
+        audio = trim_silence(audio)
+        seconds = len(audio) / SAMPLE_RATE
+        if seconds < REFERENCE_MIN_SECONDS:
+            return _error(400, "audio_too_short",
+                          f"The audio has only {seconds:.1f} s of speech; at least {REFERENCE_MIN_SECONDS:g} s is needed.",
+                          seconds=round(seconds, 1), min_seconds=REFERENCE_MIN_SECONDS)
+        limit = int(REFERENCE_MAX_SECONDS * SAMPLE_RATE)
+        trimmed = len(audio) > limit
+        audio = audio[-limit:]  # of a longer clip, the end is used
+        reference_id = uuid.uuid4().hex
+        self.references[reference_id] = audio
+        while len(self.references) > MAX_STORED:
+            self.references.popitem(last=False)
+        return web.json_response({"id": reference_id, "seconds": round(len(audio) / SAMPLE_RATE, 2), "trimmed": trimmed})
+
+    async def _converse(self, ws, conversation, first):
+        writer = sphn.OpusStreamWriter(SAMPLE_RATE)
+
+        async def send(frame):
+            pages = writer.append_pcm(frame.audio)
+            if pages:
+                await ws.send_bytes(encode_message(KIND_AUDIO, pages))
+            if frame.text:
+                await ws.send_bytes(encode_message(KIND_TEXT, frame.text.encode()))
+
+        await ws.send_bytes(encode_message(KIND_HANDSHAKE))
+        await send(first)
+        if first.done:
+            return 0
+
+        loop = asyncio.get_running_loop()
+        microphone = deque()
+        available = asyncio.Event()
+
+        async def receive():
+            reader = sphn.OpusStreamReader(SAMPLE_RATE)
+            buffer = FrameBuffer()
+            partial = 0
+            oldest = 0.0
+            try:
+                async for message in ws:
+                    received = loop.time()
+                    if message.type != aiohttp.WSMsgType.BINARY:
+                        continue
+                    kind, payload = decode_message(message.data)
+                    if kind != KIND_AUDIO or not payload:
+                        continue
+                    pcm = reader.append_bytes(payload)
+                    if pcm is None or not pcm.size:
+                        continue
+                    if partial and received - oldest > MAX_MIC_AGE_SECONDS:
+                        buffer = FrameBuffer()
+                        partial = 0
+                    if not partial:
+                        oldest = received
+                    while microphone and received - microphone[0][0] > MAX_MIC_AGE_SECONDS:
+                        microphone.popleft()
+                    for user_frame in buffer.push(pcm):
+                        microphone.append((oldest, user_frame))
+                        available.set()
+                        oldest = received
+                    partial = (partial + pcm.size) % FRAME_SAMPLES
+            finally:
+                available.set()
+
+        async def ping():
+            while not ws.closed:
+                await asyncio.sleep(PING_SECONDS)
+                await ws.send_bytes(encode_message(KIND_PING))
+
+        receiver = asyncio.create_task(receive())
+        pinger = asyncio.create_task(ping())
+        frames = 0
+        try:
+            while not ws.closed:
+                async with asyncio.timeout(CLIENT_SILENCE_SECONDS):
+                    while True:
+                        if not microphone:
+                            if receiver.done():
+                                await receiver
+                                return frames
+                            available.clear()
+                            await available.wait()
+                            continue
+                        received, pcm = microphone.popleft()
+                        if loop.time() - received <= MAX_MIC_AGE_SECONDS:
+                            break
+                frame = await conversation.step(pcm)
+                frames += 1
+                await send(frame)
+                if frame.done:
+                    break
+        finally:
+            receiver.cancel()
+            pinger.cancel()
+            await asyncio.gather(receiver, pinger, return_exceptions=True)
+        return frames
 
 
 def application(backend, **options):
@@ -258,7 +424,7 @@ if __name__ == "__main__":
     parser.add_argument("--engine-bin", default=str(here.parent.parent / "bin" / ("basalt-haru.exe" if os.name == "nt" else "basalt-haru")))
     parser.add_argument("--device", default="cuda", help="the audio side's device (cuda or cpu)")
     parser.add_argument("--max-context", type=int, default=8192, help="positions of one conversation (7.5 a second)")
-    parser.add_argument("--vram-reserve-mib", type=int, default=6144, help="VRAM the backbone leaves for the audio side")
+    parser.add_argument("--vram-reserve-mib", type=int, default=Backend.DEFAULT_VRAM_RESERVE_MIB, help="VRAM the backbone leaves for the audio side")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8998)
     parser.add_argument("--seed", type=int)
