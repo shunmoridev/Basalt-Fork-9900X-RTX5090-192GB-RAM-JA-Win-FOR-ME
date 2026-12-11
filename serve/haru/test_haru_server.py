@@ -4,13 +4,14 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import sys
 import wave
 from collections import defaultdict
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -46,7 +47,8 @@ def voice():
     return out.getvalue()
 
 
-def test_websocket(monkeypatch):
+def test_websocket(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="haru.basalt")
     torch.set_num_threads(1)
     samples = defaultdict(list)
     closed = []
@@ -69,6 +71,8 @@ def test_websocket(monkeypatch):
     monkeypatch.setattr(DummySlot, "close", lambda slot: closed.append(slot.position))
     asyncio.run(exercise(samples))
     assert len(closed) == 1
+    assert "frame 0: prompt and first output" in caplog.text
+    assert f"frames 1-{len(samples['_step'])}: step ms" in caplog.text
 
 
 async def exercise(samples):
@@ -84,6 +88,10 @@ async def exercise(samples):
                     await asyncio.sleep(0.05)
             async with client.post("/api/reference_audio", data=voice()) as reply:
                 ref = (await reply.json())["id"]
+            with patch("haru_server.MAX_REFERENCE_SAMPLES", 4 * RATE - 1):
+                async with client.post("/api/reference_audio", data=voice(), raise_for_status=False) as reply:
+                    assert reply.status == 413
+                    assert (await reply.json())["code"] == "audio_too_long"
             async with client.post("/api/session", json={"system_prompt": "Say hello.", "reference_audio_id": ref}) as reply:
                 session = (await reply.json())["id"]
             async with client.ws_connect("/api/chat", params={"session_id": session}) as ws:
@@ -161,6 +169,109 @@ async def exercise(samples):
                 assert np.percentile(jitter, 95) < 85
 
 
+def test_prompt_fills_context(monkeypatch):
+    monkeypatch.setattr(DummySlot, "remaining", 0, raising=False)
+
+    async def run():
+        backend = Backend(RELEASE, device="cpu")
+        async with TestServer(application(backend, seed=7)) as server:
+            async with aiohttp.ClientSession(server.make_url("/"), raise_for_status=True) as client:
+                async with asyncio.timeout(15):
+                    while not backend.ready():
+                        await asyncio.sleep(0.02)
+                    async with client.post("/api/reference_audio", data=voice()) as reply:
+                        ref = (await reply.json())["id"]
+                    async with client.post("/api/session", json={"reference_audio_id": ref, "system_prompt": "Hello"}) as reply:
+                        session = (await reply.json())["id"]
+                    async with client.ws_connect("/api/chat", params={"session_id": session}) as ws:
+                        assert await ws.receive_bytes() == b"\x00"
+                        assert (await ws.receive_bytes()).startswith(b"\x01OggS")
+                        async for message in ws:
+                            assert message.type == aiohttp.WSMsgType.BINARY
+                            assert message.data.startswith(b"\x02") and b"[error]" not in message.data
+                        assert ws.close_code == 1000
+
+    asyncio.run(run())
+
+
+def test_stale_microphone_frames(monkeypatch):
+    import haru_server
+
+    async def run():
+        incoming = asyncio.Queue()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        decoded = asyncio.Event()
+        seen = []
+
+        class Socket:
+            closed = False
+            send_bytes = AsyncMock()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await incoming.get()
+
+        def decode(payload):
+            value = payload[0]
+            if value == 2:
+                decoded.set()
+            return np.full(FRAME, value, dtype=np.float32)
+
+        async def step(pcm):
+            seen.append(int(pcm[0]))
+            if len(seen) == 1:
+                entered.set()
+                await release.wait()
+            return SimpleNamespace(audio=tone(FRAME), text="", done=len(seen) == 2)
+
+        def put(value):
+            incoming.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=bytes([1, value])))
+
+        monkeypatch.setattr(haru_server, "MAX_MIC_AGE_SECONDS", 0.2)
+        monkeypatch.setattr(sphn, "OpusStreamReader", lambda rate: SimpleNamespace(append_bytes=decode))
+        first = SimpleNamespace(audio=tone(FRAME), text="", done=False)
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(haru_server.HaruServer._converse(None, Socket(), SimpleNamespace(step=step), first))
+            put(1)
+            await entered.wait()
+            put(2)
+            await decoded.wait()
+            await asyncio.sleep(0.25)
+            put(3)
+            release.set()
+            assert await task == 2
+        assert seen == [1, 3]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_decoded_reference_limit(monkeypatch, fallback):
+    import haru_server
+    import soundfile as sf
+
+    samples = np.zeros(8193, dtype=np.float32)
+    monkeypatch.setattr(haru_server, "MAX_REFERENCE_SAMPLES", samples.size - 1)
+    if fallback and not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg unavailable")
+    for count in (samples.size - 1, samples.size):
+        stream = io.BytesIO()
+        sf.write(stream, samples[:count], RATE, format="FLAC")
+        data = stream.getvalue()
+        assert len(data) < count
+        with monkeypatch.context() as context:
+            if fallback:
+                context.setattr(sf, "SoundFile", Mock(side_effect=sf.LibsndfileError(1)))
+            if count == samples.size:
+                with pytest.raises(haru_server.ReferenceTooLong):
+                    haru_server.decode_reference(data)
+            else:
+                assert haru_server.decode_reference(data).size == count
+
+
 def test_incomplete_microphone_frames_release_slot(monkeypatch):
     import haru_server
 
@@ -198,6 +309,7 @@ def test_incomplete_microphone_frames_release_slot(monkeypatch):
 
 def test_shutdown_before_child_registration():
     backend = Backend(RELEASE)
+    assert backend.vram_reserve_mib == 6144
     child = Mock()
     try:
         backend.stop()
@@ -233,6 +345,7 @@ def test_indexed_audio_weights(tmp_path, monkeypatch):
     class Parts(torch.nn.Module):
         def __init__(self, config):
             super().__init__()
+            self.embed = haru_audio.ScalarEmbed(4)
             self.register_buffer("latent_scale", torch.zeros(()))
             self.register_buffer("latent_bias", torch.zeros(()))
 
@@ -240,10 +353,16 @@ def test_indexed_audio_weights(tmp_path, monkeypatch):
     monkeypatch.setattr(haru_audio, "AudioSession", lambda parts, seed: parts)
     index = {"latent_scale": "scale.safetensors", "latent_bias": "bias.safetensors",
              "lm.unused": "unopened.safetensors"}
+    embed = haru_audio.ScalarEmbed(4)
+    embed_state = {"embed." + name: value for name, value in embed.state_dict().items()}
+    index.update(dict.fromkeys(embed_state, "embed.safetensors"))
+    save_file(embed_state, tmp_path / "embed.safetensors")
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
     save_file({"latent_scale": torch.tensor(2.0), "lm.extra": torch.ones(1)}, tmp_path / index["latent_scale"])
     save_file({"latent_bias": torch.tensor(0.5)}, tmp_path / index["latent_bias"])
     parts = haru_audio.load(tmp_path, Path(RELEASE) / "config.json")
+    torch.testing.assert_close(parts.embed.freqs, embed.freqs, rtol=0, atol=0)
+    assert parts.embed.fc1.weight.dtype == torch.bfloat16
     assert parts.latent_scale.item() == 2.0 and parts.latent_bias.item() == 0.5
 
 
