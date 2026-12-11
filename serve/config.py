@@ -21,7 +21,7 @@ CONFIG_VERSION = 2                          # the config file's "version"; a fil
 RUNNING_MAX = 64                            # the most slots; each engine refuses a start above its own
 CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the config file
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
-ENTRY_OPTIONS = frozenset({"model", "alias"})
+ENTRY_OPTIONS = frozenset({"model", "alias", "idea-alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
@@ -118,6 +118,8 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
     """The command-line words of one server option from a config file, so every command-line check applies."""
     name = config_name(key)
     flag = "--" + name
+    if name == "idea-alias" and not isinstance(value, str):
+        raise ValueError(f"{where}.{key}: expected a model name")
     if name == "vision":                               # a mode; booleans are refused
         try:
             return ["--vision", vision_mode(value)]
@@ -266,7 +268,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
         return [parse_settings(ap, cli)]
-    given = [f for f, v in (("--model", a_cli.model), ("--alias", a_cli.alias)) if v]
+    given = [f for f, v in (("--model", a_cli.model), ("--alias", a_cli.alias), ("--idea-alias", a_cli.idea_alias)) if v]
     if given:
         verb = "is" if len(given) == 1 else "are"
         raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
@@ -622,6 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run a scripted engine instead of the model, for clients and tests (no --model needed)")
     ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
     ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
+    ap.add_argument("--idea-alias", help="additional chat model name for a random Japanese idea prompt")
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--max-running", type=running_count, metavar="N",
                     help="the most requests that run at once, "

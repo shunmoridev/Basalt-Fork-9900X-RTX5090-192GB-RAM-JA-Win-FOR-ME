@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import json
+import random
 import re
 import threading
 import uuid
@@ -573,6 +574,31 @@ def _object_list(value, name: str) -> list[dict]:
     if not isinstance(value, list) or not all(isinstance(m, dict) for m in value):
         raise ValueError(f"{name} must be a list of objects")
     return value
+
+
+IDEA_WORDS = ("万華鏡", "潮汐", "化石", "鍵穴", "砂時計", "苔", "方位磁針", "木漏れ日",
+              "活版", "折り紙", "風鈴", "地下水", "糸車", "星座", "年輪", "蜃気楼")
+
+
+def apply_idea_prompt(req: dict) -> tuple[dict, str | None]:
+    messages = _object_list(req.get("messages"), "messages")
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if message.get("role") != "user":
+            continue
+        word = random.Random(req.get("seed")).choice(IDEA_WORDS)
+        prefix = f"（連想のきっかけ: 「{word}」。必要なら自由に使ってください）\n"
+        content = message.get("content")
+        if isinstance(content, str) or content is None:
+            content = prefix + (content or "")
+        elif isinstance(content, (list, dict)):
+            content = [{"type": "text", "text": prefix}, *(content if isinstance(content, list) else [content])]
+        else:
+            raise ValueError("message content must be a string, list, or object")
+        messages = list(messages)
+        messages[index] = {**message, "content": content}
+        return {**req, "messages": messages}, word
+    return req, None
 
 
 _TOOL_ORDERS: "OrderedDict[tuple, None]" = OrderedDict()   # orders of tool names seen, least recently used first

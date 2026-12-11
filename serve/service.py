@@ -185,9 +185,13 @@ class Service:
     def literals(self, value) -> None:
         self._literals = value
 
+    idea_alias: str | None = None
+
     def served_names(self) -> list[str]:
-        """The model names a request may use: the one /v1/models lists, and the model file's own name."""
+        """The listed model names and the model file's own name."""
         names = [self.model]
+        if self.idea_alias:
+            names.append(self.idea_alias)
         path = getattr(self.engine, "model_path", None)
         if isinstance(path, str) and path:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
@@ -2336,7 +2340,8 @@ class Service:
                             now = time.time()
                             rate = n / max(1e-6, now - ft) if ft else 0.0
                             print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                                            dl, hit_rate, pcie_share, ssd_share), flush=True)
+                                            dl, hit_rate, pcie_share, ssd_share,
+                                            idea_word=getattr(self.request_ctx, "idea_word", None)), flush=True)
                             if finish == "length" and parser.state == "reasoning":
                                 print("[server] warning: max tokens reached while thinking, no answer "
                                       "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
@@ -2667,7 +2672,8 @@ def spill_of(info: dict) -> dict | None:
 
 def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, cancelled: bool,
               timings: dict | None, ttft: float | None, wall_rate: float, dl: float | None = None,
-              hit: float | None = None, pcie: float | None = None, ssd: float | None = None) -> str:
+              hit: float | None = None, pcie: float | None = None, ssd: float | None = None,
+              *, idea_word: str | None = None) -> str:
     """The request's closing log line: slot, prompt (total, cached, read time, read rate), reply (count, rate,
     drafts accepted, tokens per window), time to the first token, end, expert cache hit and PCIe share.
     `timings` is request_timings(); None when the engine gave no clock."""
@@ -2693,6 +2699,8 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
         groups.append(f"pcie={pcie * 100:.1f}%")
     if ssd is not None:
         groups.append(f"ssd={ssd * 100:.1f}%")
+    if idea_word:
+        groups.append(f"idea_word={idea_word}")
     return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 

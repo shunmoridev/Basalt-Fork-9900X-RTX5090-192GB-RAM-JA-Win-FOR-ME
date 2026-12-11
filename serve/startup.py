@@ -43,18 +43,31 @@ class Slot:
     svc: object | None = None
     names: list[str] = field(default_factory=list)
     max_context: int = 0
+    idea_alias: str | None = None
 
     def answers_to(self, name: str) -> bool:
-        return name == self.name or name == self.file or name in self.names
+        return name == self.name or name == self.file or name == self.idea_alias or name in self.names
 
 
 class Registry:
-    def __init__(self, entries: list[tuple[str, str] | tuple[str, str, int]]):
-        """`entries`: (name, model file name[, configured max_context]) of each configured model, in order."""
-        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0) for e in entries]
+    def __init__(self, entries: list[tuple[str, str] | tuple[str, str, int] | tuple[str, str, int, str | None]]):
+        """`entries`: (name, model file name[, configured max_context[, idea alias]]) of each configured model, in order."""
+        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0,
+                           idea_alias=e[3] if len(e) > 3 else None) for e in entries]
         self.cv = threading.Condition()
         self.done = False                       # every slot has left `starting`
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
+
+    def check_idea_aliases(self, model_names=()) -> None:
+        names = {name for slot in self.slots for name in (slot.name, slot.file)}
+        names.update(model_names)
+        for slot in self.slots:
+            alias = slot.idea_alias
+            if alias is None:
+                continue
+            if not alias.strip() or alias in names:
+                raise ValueError(f"--idea-alias {alias!r}: expected a unique, non-empty model name")
+            names.add(alias)
 
     def slot_for(self, name) -> Slot | None:
         if isinstance(name, str):

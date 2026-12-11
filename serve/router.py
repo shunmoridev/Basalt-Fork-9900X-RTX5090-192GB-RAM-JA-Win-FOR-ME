@@ -135,6 +135,7 @@ class Router:
     def add_service(self, svc, index: int, replicas=()) -> None:
         """Register the model of slot `index`: from now on requests are served by it."""
         with self.cv:
+            svc.idea_alias = self.registry.slots[index].idea_alias
             if replicas:
                 self.pools[svc] = replicas
                 self.primary.update((r, svc) for r in replicas)
@@ -186,6 +187,16 @@ class Router:
             return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
                     for slot in list(self.registry.slots)]
         return [self._row(svc) for svc in self.services]
+
+    def listed_models(self) -> list[dict]:
+        rows = self.models()
+        entries = self.registry.slots if self.registry is not None else self.services
+        listed = []
+        for row, entry in zip(rows, entries):
+            listed.append(row)
+            if entry.idea_alias:
+                listed.append({**row, "id": entry.idea_alias})
+        return listed
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()

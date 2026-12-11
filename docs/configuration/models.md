@@ -26,6 +26,22 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
 
+### Creative chat alias
+
+Set `idea-alias` on a model entry to list a second name in `/v1/models` and Open WebUI:
+
+```json
+{ "version": 2, "models": [{ "model": "chat.basalt", "alias": "chat", "idea-alias": "chat-idea" }] }
+```
+
+Both names share the same loaded model, engine and conversation cache. The option is off when omitted.
+Choose a name distinct from all model names, file names and other aliases.
+For OpenAI Chat Completions and Anthropic Messages, selecting `chat-idea` prefixes the last user message with
+`（連想のきっかけ: 「<単語>」。必要なら自由に使ってください）` and a newline. Earlier messages keep their original text.
+The server picks one word from a built-in Japanese list per request. Supply an integer `seed` to repeat the choice.
+The streaming or non-streaming response carries the UTF-8 percent-encoded word in `X-Basalt-Idea-Word`,
+and the request's closing log line shows `idea_word`. A request with no user message receives no prefix or word.
+
 ## Checks at start
 
 Each entry is checked before anything loads, by the engine's own rules:
