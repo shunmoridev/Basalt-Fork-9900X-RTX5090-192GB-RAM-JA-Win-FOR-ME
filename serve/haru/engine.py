@@ -104,8 +104,6 @@ class BasaltEngine:
                 self.hidden_size, self.vocab, self.pad, self.eop, self.max_context = struct.unpack("<5i", self._read(20))
         except BaseException:
             self.kill()
-            self.proc.stdin.close()
-            self.proc.stdout.close()
             raise
 
     @contextmanager
@@ -178,7 +176,9 @@ class BasaltEngine:
         exact (PAD, EOP) logits, and logits [vocab] if requested."""
         if not self.alive:
             raise self._lost("the process is gone")
-        tokens = np.ascontiguousarray(tokens, "<i4")
+        tokens = np.asarray(tokens, dtype="<i4")
+        if tokens.ndim != 1:
+            raise ValueError("expected a one-dimensional token array")
         n = len(tokens)
         if n == 0:
             raise ValueError("a frame needs at least one row")
@@ -213,18 +213,19 @@ class BasaltEngine:
             except (OSError, ValueError, EngineError, subprocess.TimeoutExpired):
                 pass
         self.kill()
-        self.proc.stdin.close()
-        self.proc.stdout.close()
 
     def kill(self):
         """Safe from any thread. A pending reply read will fail."""
         self.dead = True
-        if self.proc.poll() is None:
-            self.proc.kill()
         try:
+            if self.proc.poll() is None:
+                self.proc.kill()
             self.proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
+        finally:
+            self.proc.stdin.close()
+            self.proc.stdout.close()
 
 
 class BasaltSlot:

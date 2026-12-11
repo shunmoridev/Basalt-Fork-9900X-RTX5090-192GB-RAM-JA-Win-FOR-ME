@@ -86,6 +86,22 @@ class HaruPipeTest(unittest.TestCase):
         self.assertEqual(engine.position, 0)
         engine.close()
         self.assertEqual(engine.proc.returncode, 0)
+        self.assertTrue(engine.proc.stdin.closed and engine.proc.stdout.closed)
+
+    def test_kill_closes_pipes(self):
+        engine = self.start_child()
+        engine.kill()
+        self.assertTrue(engine.proc.stdin.closed and engine.proc.stdout.closed)
+
+    def test_invalid_token_rank(self):
+        engine = self.start_child()
+        for tokens in (2, [[1, 2]], [[1], [2]]):
+            with self.subTest(tokens=tokens), patch.object(engine, "_write") as write:
+                with self.assertRaisesRegex(ValueError, "one-dimensional"):
+                    engine.frame(tokens)
+                write.assert_not_called()
+        self.assertEqual(engine.position, 0)
+        engine.frame([1])
 
     def test_refusal(self):
         engine = self.start_child()
