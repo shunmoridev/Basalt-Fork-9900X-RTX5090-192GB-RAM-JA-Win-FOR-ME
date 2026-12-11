@@ -88,6 +88,10 @@ int main(int argc, char** argv) {
     int32_t ids[2] = {-1, -1};
     {
         const GgufFile gg(pack);
+        if (!gg.find("haru.output_control.weight")) {
+            log::error("basalt-haru", "pack lacks the PAD and EOP rows in haru.output_control.weight");
+            return 1;
+        }
         const char* keys[2] = {"haru.pad_token_id", "haru.eop_token_id"};
         for (int k = 0; k < 2; ++k)
             if (const auto* v = gg.get(keys[k]); v && v->type == MetaType::U64) ids[k] = (int32_t) v->u;

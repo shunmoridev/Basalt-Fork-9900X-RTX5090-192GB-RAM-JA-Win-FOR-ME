@@ -35,7 +35,11 @@ int main(int argc, char** argv) {
             std::string s = ss.str();
             for (char& c : s) if (c == ',') c = ' ';
             std::istringstream is(s);
-            for (long v; is >> v;) tokens.push_back((int32_t) v);
+            while (is >> std::ws && !is.eof()) {
+                int32_t token;
+                require(bool(is >> token), "invalid token id");
+                tokens.push_back(token);
+            }
         }
         require(!tokens.empty(), "no tokens");
         core::ModelFile file;
@@ -58,6 +62,8 @@ int main(int argc, char** argv) {
         auto& slot = *start.sessions.at(0);
         const auto& desc = start.model->desc();
         const size_t H = (size_t) desc.n_embd, V = (size_t) desc.n_vocab, T = tokens.size();
+        for (int32_t token : tokens)
+            require(token >= 0 && (size_t) token < V, "token id outside vocabulary");
         std::printf("%s\n", slot.info_words().c_str());
         std::vector<float> extra;
         if (std::string(argv[3]) != "-") {
