@@ -34,6 +34,7 @@ from serve.api.openai import checked_n, checked_return_progress, checked_stream_
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
+from serve.util.text import latest_user_text
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -137,6 +138,19 @@ def _clean_log_token(text: str, limit: int = 64) -> str:
     """Strip ASCII control characters and bound length before printing an untrusted identifier."""
     clean = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
     return clean[:limit] + ("..." if len(clean) > limit else "")
+
+
+_KANA = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\u31f0-\u31ff\uff66-\uff9d"
+                   r"\U0001aff0-\U0001afff\U0001b000-\U0001b16f]")
+_OTHER_OUTPUT = re.compile(r"(?:英語|英文|中国語|韓国語|ロシア語|ドイツ語|フランス語|スペイン語)"
+                           r"(?:で(?:答|回答|返|書|出力)|に(?:訳|翻訳))|(?:コード|スクリプト)(?:を)?(?:書|生成|出力)")
+
+
+def _ja_guard(req, text):
+    enabled = req.get("ja_guard", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("ja_guard: expected a boolean")
+    return enabled and _KANA.search(text) is not None and _OTHER_OUTPUT.search(text) is None
 
 
 def starting_guard(method):
@@ -1081,6 +1095,7 @@ def make_handler(target: Service | Router):
 
         def _openai(self, req):
             messages, tools, kw = openai_to_messages(req)
+            req["ja_guard"] = _ja_guard(req, latest_user_text(messages))
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
             self.svc.require_grammar(req.get("response_format"))
@@ -1276,6 +1291,7 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "reasoning_budget_tokens") from None
             try:
+                req["ja_guard"] = _ja_guard(req, latest_user_text(messages))
                 checked_sampling(req)
                 self.svc.require_more_samplers(req)
             except ValueError as e:
@@ -1401,6 +1417,7 @@ def make_handler(target: Service | Router):
             stop = req.get("stop")
             stop_strings(req)                                 # a bad stop is a 400 before streaming, as in _openai
             sampling = self._sampling_from_raw(req, kobold=False)
+            sampling["ja_guard"] = _ja_guard(req, prompt)
             spec = self._request_grammar(req)
             if spec is not None:
                 sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
@@ -1490,6 +1507,7 @@ def make_handler(target: Service | Router):
                 raise ValueError("prompt: a string")
             max_new = int(req.get("max_length") or 0)
             sampling = self._sampling_from_raw(req, kobold=True)
+            sampling["ja_guard"] = _ja_guard(req, prompt)
             spec = self._request_grammar(req)
             if spec is not None:
                 sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
@@ -1588,6 +1606,7 @@ def make_handler(target: Service | Router):
 
         def _anthropic(self, req):
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+            req["ja_guard"] = _ja_guard(req, latest_user_text(messages))
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
             max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
             response_format = anthropic_format(req)            # structured outputs

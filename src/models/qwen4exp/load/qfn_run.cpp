@@ -84,6 +84,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("phase temperatures need --serve");
         if (o.ja_anti_cn && (!o.serve || !one_card))
             return fatal_start_error("--ja-anti-cn needs serving on one GPU");
+        if (o.ja_anti_latin && (!o.serve || !one_card))
+            return fatal_start_error("--ja-anti-latin needs serving on one GPU");
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && one_card));
         // the pack's plain block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with

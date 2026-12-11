@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/head_topk.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -661,7 +662,7 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
         return true;
     }
     if (head->weights() == nullptr) { err = "dmtp: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
-    if (head->type() == kGgmlQ8_0 && (!head->planes() || n_embd_ == 2048) &&
+    if (!standing_bias_ && head->type() == kGgmlQ8_0 && (!head->planes() || n_embd_ == 2048) &&
         kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
@@ -971,7 +972,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         wg::pack(rows, N, N, Dn, act_, s);
         if (topk_scr_ != nullptr) {
             kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_codes_, i8_scales_, nullptr,
-                                    n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+                                    n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s, standing_bias_);
         } else {
             kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
             if (screen_ != nullptr) {
@@ -982,6 +983,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
                     kernels::q80p_mmvq(head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
                 else
                     kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
+                if (standing_bias_) kernels::add_vocab_bias(logits_, Dn, (int) n_vocab_, standing_bias_, nullptr, s);
                 kernels::row_logprobs(logits_, Dn, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
             }
         }

@@ -1384,6 +1384,15 @@ public:
         bool ok() const { return true; }
         SessionRequest& q_;
     };
+    Flow bind_request_bias() {
+        const auto& bias = logit_bias();
+        const basalt::model::Result r = rt_.session().set_logit_bias(bias.empty() ? nullptr : bias.data());
+        if (!r.ok()) {
+            std::printf("ERR %s\n", r.message.c_str());
+            return Flow::next;
+        }
+        return Flow::proceed;
+    }
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     void decode_state_begin() {
@@ -1831,6 +1840,7 @@ public:
             }
         }
         if (req_dflash2_chain_conf > 0.0f && n_draft_ == kChainBlock &&
+            (!answer_guard.enabled() || answer_guard.window_rows(drafts_.data(), n_draft_) > n_draft_) &&
             max_window() >= 2 * kChainBlock + 1 && skip_limit_ == 0) {
             auto& session = rt_.session();
             const int64_t pos = p + a + 1;
@@ -1934,7 +1944,7 @@ private:
         if ((target || skip) && rt_.semi_lossy_solo() &&
             ppl == nullptr && req_score < 0 && req_logprobs < 0 && !geni && logit_bias().empty() &&
             (gguard == nullptr || !gguard->on() || req_semi_lossy_scope == SemiLossyScope::CodeTools) &&
-            !phase_temperature.active()) {
+            !phase_temperature.active() && !answer_guard.enabled()) {
             semi_lossy_stats.enabled = true;
             target_log_ratio_ = target ? std::log(req_semi_lossy_target) : 0.0f;
             skip_limit_ = skip ? req_semi_lossy_max_skip : 0;
@@ -1980,13 +1990,7 @@ private:
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
         rt_.session().request_drafter_begin();
-        const auto& bias = logit_bias();
-        const basalt::model::Result r = rt_.session().set_logit_bias(bias.empty() ? nullptr : bias.data());
-        if (!r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return Flow::next;
-        }
-        return Flow::proceed;
+        return bind_request_bias();
     }
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);

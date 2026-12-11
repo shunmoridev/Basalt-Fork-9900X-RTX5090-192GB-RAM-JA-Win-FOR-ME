@@ -28,10 +28,10 @@ int main() {
         speculative.verified(1, false, options);
     }
     if (speculative.block() || speculative.gear_switches) return 6;
-    using basalt::models::qwen4exp::non_japanese_kanji;
-    if (!non_japanese_kanji("\xe5\xaf\xb9\xe8\xb1\xa1") ||
-        non_japanese_kanji("\xe8\xa9\x95\xe4\xbe\xa1") || non_japanese_kanji("\xe9\xa0\xb0") ||
-        non_japanese_kanji("print(42)") || non_japanese_kanji("\xe5\xaf")) return 7;
+    using basalt::models::qwen4exp::standing_ja_token;
+    if (!standing_ja_token("\xe5\xaf\xb9\xe8\xb1\xa1") ||
+        standing_ja_token("\xe8\xa9\x95\xe4\xbe\xa1") || standing_ja_token("\xe9\xa0\xb0") ||
+        standing_ja_token("print(42)") || standing_ja_token("\xe5\xaf")) return 7;
 
     if (!(classify_dual_token("\n```") & CLASS_CODE_FENCE) || classify_dual_token("``") != 0 ||
         classify_dual_token("    ") != CLASS_CODE_STRUCT || classify_dual_token(" return") != CLASS_CODE_STRUCT ||

@@ -616,6 +616,7 @@ private:
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);
+    int draft_bias_bound_ = -1;
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias

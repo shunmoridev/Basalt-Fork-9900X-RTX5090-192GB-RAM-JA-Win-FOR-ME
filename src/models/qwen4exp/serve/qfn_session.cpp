@@ -540,7 +540,7 @@ Result QfnSession::resample_row(int row, const uint32_t* allow_mask, const float
 
 
 Result QfnSession::set_logit_bias(const float* bias) {
-    if (e_.turns) return e_.slot_bias(b_, bias);   // each slot's own bias, set before its window
+    if (e_.turns || e_.o.draft_bias_buffer) return e_.slot_bias(b_, bias);
     if (solo_now()) return e_.solo_bias(bias);
     if (bias == e_.o.standing_logit_bias.data()) return {};   // every slot already has the same standing bias
     // the verifier's bias is one for every row of a window, so a slot cannot take its own beside the others

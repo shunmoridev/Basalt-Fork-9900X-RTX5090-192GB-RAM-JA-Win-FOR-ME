@@ -9,7 +9,7 @@
 
 namespace basalt::models::qwen4exp {
 
-inline bool non_japanese_kanji(std::string_view bytes) {
+inline bool standing_ja_token(std::string_view bytes) {
     constexpr uint64_t rejected[] = {
         0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL,
         0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL,
@@ -120,24 +120,44 @@ inline bool non_japanese_kanji(std::string_view bytes) {
         0xffffffffb1ffffffULL, 0x5cdfffffffffffffULL, 0x20ffd99f5f51e6fdULL, 0xc52f7ede84e80fefULL,
         0xb7ffeffcffd7be7fULL, 0xff3beb307feb33ffULL, 0xfffffffecfdfdfffULL, 0xffffffffffffffffULL,
     };
+    // Unicode Script=Hangul or Script=Cyrillic. A split UTF-8 fragment alone identifies neither.
+    constexpr uint32_t scripts[][2] = {
+        {0x400, 0x484}, {0x487, 0x52f}, {0x1100, 0x11ff}, {0x1c80, 0x1c8a},
+        {0x1d2b, 0x1d2b}, {0x1d78, 0x1d78}, {0x2de0, 0x2dff}, {0x302e, 0x302f},
+        {0x3131, 0x318e}, {0x3200, 0x321e}, {0x3260, 0x327e}, {0xa640, 0xa69f},
+        {0xa960, 0xa97c}, {0xac00, 0xd7a3}, {0xd7b0, 0xd7c6}, {0xd7cb, 0xd7fb},
+        {0xfe2e, 0xfe2f}, {0xffa0, 0xffbe}, {0xffc2, 0xffc7}, {0xffca, 0xffcf},
+        {0xffd2, 0xffd7}, {0xffda, 0xffdc}, {0x1e030, 0x1e06d}, {0x1e08f, 0x1e08f},
+    };
+    bool valid = true;
     bool rejected_kanji = false;
     for (size_t i = 0; i < bytes.size();) {
         const size_t first = i;
         const uint8_t ch = static_cast<uint8_t>(bytes[i]);
         const size_t width = ch < 0x80 ? 1 : ch >= 0xc2 && ch < 0xe0 ? 2 :
                              ch >= 0xe0 && ch < 0xf0 ? 3 : ch >= 0xf0 && ch <= 0xf4 ? 4 : 0;
-        if (width == 0 || bytes.size() - i < width) return false;
-        for (size_t j = 1; j < width; ++j)
-            if ((static_cast<uint8_t>(bytes[i + j]) & 0xc0) != 0x80) return false;
+        bool complete = width && bytes.size() - i >= width;
+        for (size_t j = 1; complete && j < width; ++j)
+            complete = (static_cast<uint8_t>(bytes[i + j]) & 0xc0) == 0x80;
+        if (!complete) {
+            valid = false;
+            ++i;
+            continue;
+        }
         const uint32_t cp = basalt::program::json::next_cp(bytes, i);
         if ((width == 3 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) ||
-            (width == 4 && (cp < 0x10000 || cp > 0x10ffff)) || i != first + width) return false;
+            (width == 4 && (cp < 0x10000 || cp > 0x10ffff)) || i != first + width) {
+            valid = false;
+            continue;
+        }
+        for (const auto& range : scripts)
+            if (cp >= range[0] && cp <= range[1]) return true;
         if (cp >= 0x3400 && cp <= 0x9fff) {
             const uint32_t offset = cp - 0x3400;
             rejected_kanji |= ((rejected[offset / 64] >> (offset % 64)) & 1) != 0;
         }
     }
-    return rejected_kanji;
+    return valid && rejected_kanji;
 }
 
 }  // namespace basalt::models::qwen4exp

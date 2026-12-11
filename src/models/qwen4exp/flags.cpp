@@ -106,6 +106,18 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
+    else if (a == "--ja-anti-latin") {
+        o.ja_anti_latin = -3.0f;
+        if (args.peek() && std::string_view(args.peek()).substr(0, 2) != "--") {
+            char* end = nullptr;
+            const char* token = args.next("--ja-anti-latin");
+            o.ja_anti_latin = std::strtof(token, &end);
+            if (end == token || *end || !std::isfinite(o.ja_anti_latin) || o.ja_anti_latin >= 0) {
+                basalt::log::error("basalt", "--ja-anti-latin needs a finite negative bias");
+                code = 2;
+            }
+        }
+    }
     else if (a == "--ja-anti-cn") o.ja_anti_cn = true;
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--dump-windows") o.dump_windows = args.next("--dump-windows");

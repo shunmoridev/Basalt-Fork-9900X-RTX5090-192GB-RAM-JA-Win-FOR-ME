@@ -16,6 +16,15 @@ Flow Request::read_prompt() {
     req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;
     phase_temperature = basalt::program::ThinkTemperature(runtime_.o.think_temperatures, req_temperature, ids);
+    if (req_ja_guard && runtime_.o.answer_bias_vocab && !ppl && req_score < 0) {
+        const std::span<const int64_t> all(ids);
+        const size_t split = all.size() - (size_t) reply_drawn();
+        const auto& markers = runtime_.o.think_temperatures;
+        answer_guard.start(*runtime_.o.answer_bias_vocab, markers.open, markers.close, all.first(split), all.subspan(split));
+        guarded_bias = runtime_.o.answer_logit_bias;
+        const auto& base = base_bias();
+        for (size_t i = 0; i < base.size(); ++i) guarded_bias[i] += base[i];
+    }
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;
     req_sp.seed = req_seed_given ? req_seed

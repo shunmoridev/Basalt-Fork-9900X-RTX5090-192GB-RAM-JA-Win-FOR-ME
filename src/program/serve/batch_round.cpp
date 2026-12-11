@@ -145,6 +145,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit, bool cap_prompt) {
             if (!w.from_sfx) w.n_neural = gr.kept;
         }
     }
+    if (sl.answer_guard.enabled()) {
+        T = w.T = sl.answer_guard.window_rows(w.win.data() + 1, T - 1);
+        w.n_neural = std::min(w.n_neural, T - 1);
+    }
     w.win.resize((size_t) T);
     w.out.assign((size_t) T, -1);
     w.d = {};
@@ -231,7 +235,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                                                      std::max<int64_t>(1, ctx - sl.p - 1));
         std::string why;
         if (!sl.script_guard.check_window(
-                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
+                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.current_bias(),
                 [&](int miss, const std::vector<float>& bias, int32_t& t) {
                     const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
                     if (!r.ok()) why = r.message;
@@ -242,14 +246,14 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (sl.guard != nullptr && sl.guard->on()) {
         std::shared_ptr<const std::vector<float>> g_sb;
         std::vector<float> g_comb;
-        const std::vector<float>* g_bias_ptr = &sl.bias;
+        const std::vector<float>* g_bias_ptr = &sl.current_bias();
         const bool script_bias_on = sl.script_guard.on && script_vocab;
         if (script_bias_on) {
-            if (sl.bias.empty()) {
+            if (sl.current_bias().empty()) {
                 g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
                 g_bias_ptr = g_sb.get();
             } else {
-                script_vocab->combined_bias(sl.bias, sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
+                script_vocab->combined_bias(sl.current_bias(), sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
                 g_bias_ptr = &g_comb;
             }
         }
@@ -324,6 +328,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (const basalt::model::Result r = s.row_logprobs(0, emit_a + 1, out_.data(), sl.lp_top, lp_rows.data()); !r.ok())
             return failed(r.message);
     }
+    const bool answer_bias_before = sl.answer_guard.applies();
     for (int i = 0; i <= emit_a && fin == nullptr; ++i) {
         const int32_t y = out_[(size_t) i];
         if (sl.lp_top >= 0)   // ahead of the BT line
@@ -334,11 +339,16 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.p;
         sl.x = y;
         sl.phase_temperature.commit(y);
+        sl.answer_guard.commit(y);
         if (sl.sfx) sl.sfx->append(y);
         if (sl.shadow) sl.shadow->emit(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+    }
+    if (answer_bias_before != sl.answer_guard.applies()) {
+        const auto& bias = sl.current_bias();
+        if (auto r = s.set_logit_bias(bias.empty() ? nullptr : bias.data()); !r.ok()) return failed(r.message);
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);

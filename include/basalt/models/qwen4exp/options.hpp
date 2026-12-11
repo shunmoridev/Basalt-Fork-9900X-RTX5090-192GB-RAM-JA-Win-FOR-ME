@@ -26,6 +26,8 @@ struct Options : CommonOptions {
     DualDraftOptions dual;
     std::vector<uint8_t> dual_token_classes;   ///< CPU-only router table, built from the loaded pack
     bool ja_anti_cn = false;
+    float ja_anti_latin = 0.0f;
+    float* draft_bias_buffer = nullptr;
     /// The forms the pack's weights are in, from its sections (qfn_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)

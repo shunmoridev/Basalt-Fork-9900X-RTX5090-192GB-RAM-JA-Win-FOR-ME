@@ -169,7 +169,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-    if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
+    if ((turns || o.draft_bias_buffer) && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
         static const std::vector<float> none;
         const std::vector<float>& v = (size_t) b < slot_bias_.size() ? slot_bias_[(size_t) b] : none;
         if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
@@ -267,6 +267,17 @@ Result QfnEngine::solo_draft(QfnSession& session, int32_t anchor, int64_t pos, i
     (void) n;
     std::string e;
     solo_n_ = 0;
+    if (o.draft_bias_buffer && draft_bias_bound_ != session.slot()) {
+        const auto& bias = slot_bias_.at((size_t) session.slot());
+        const size_t bytes = (size_t) n_vocab * sizeof(float);
+        // Captured draft graphs retain this address. Publish its new contents before either draft stream reads them.
+        const auto stream = ver.stream();
+        const auto status = bias.empty() ? cudaMemsetAsync(o.draft_bias_buffer, 0, bytes, stream)
+                                         : cudaMemcpyAsync(o.draft_bias_buffer, bias.data(), bytes, cudaMemcpyHostToDevice, stream);
+        if (status != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
+            return {Status::Error, "Japanese draft bias upload failed"};
+        draft_bias_bound_ = session.slot();
+    }
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (dual_on()) session.dual_proposed(pos);
     if (df_on && (!dual_on() || session.dual_.block())) return solo_draft_block(anchor, pos);
@@ -490,6 +501,7 @@ Result QfnEngine::slot_bias(int b, const float* bias) {
         }
         bias_any_ = true;
     }
+    draft_bias_bound_ = -1;
     bias_bound_ = -2;   // the next window sets its slot's
     return {};
 }
