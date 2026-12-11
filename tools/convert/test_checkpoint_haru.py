@@ -85,9 +85,21 @@ class HaruTest(unittest.TestCase):
                                            "--checkpoint", str(meta / ("haru-" + release)),
                                            "--headers", str(meta / ("headers-" + release + ".json"))], text=True)
             self.assertIn("48 layers x 256 experts x 5308560 bytes\t65231585280", out)
-            self.assertIn("7294398464 bytes", out)
+            dense_bytes = 7294788608 if release == "nvfp4" else 7294398464
+            self.assertIn(f"{dense_bytes} bytes", out)
             self.assertIn("blk.47.exp_probs_b.bias\tF32\t[256]\t1024", out)
             self.assertIn("haru.latent_scale\tBF16\t[1]\t2", out)
+
+    def test_invalid_scalar_size(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config.json").write_text("{}")
+            for dtype, size in (("F32", 8), ("BF16", 1)):
+                with self.subTest(dtype=dtype):
+                    write_safetensors(root / "model-00001-of-00001.safetensors",
+                                      {"input_scale": (dtype, (), bytes(size))})
+                    with self.assertRaisesRegex(C.S.ConvertError, "invalid scalar byte length"):
+                        C.Checkpoint(root)
 
     def test_synthetic_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,6 +168,8 @@ class HaruTest(unittest.TestCase):
             subprocess.run(command, env=cpu, check=True)
             mf = ModelFile(str(pack))
             meta = json.loads(mf.read("meta"))
+            self.assertNotIn("input_scale unused", meta["experts"]["source"])
+            self.assertIn("input_scale", meta["experts"]["activation_scales"])
             self.assertNotIn("vision", meta)
             self.assertEqual(meta["mtp"]["layers"], 0)
             self.assertEqual(meta["gguf_kv"]["haru.eop_token_id"], 9)

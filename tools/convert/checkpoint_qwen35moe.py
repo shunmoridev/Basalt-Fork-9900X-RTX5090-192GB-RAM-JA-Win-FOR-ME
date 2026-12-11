@@ -76,6 +76,7 @@ class MoePlan(Q.Plan):
     RULES = MOE_RULES
     V_HEADS = 32
     DENSE = False
+    NVFP4_ACTIVATION_SCALES = "Checkpoint input_scale unused"
 
     def keys(self, ck):
         """Every language-model tensor but the fused experts, the next-token block's (in its own file) after the layers."""
@@ -191,17 +192,21 @@ class MoePlan(Q.Plan):
             job.bytes(name + ".layout", layout)
         source = []
         if self.nvfp4_layers:
-            source.append("ModelOpt NVFP4 repacked without rounding; input_scale unused")
+            source.append("ModelOpt NVFP4 weights repacked without rounding")
         if len(self.nvfp4_layers) < len(self.experts):
             source.append("BF16 gate/up/down rounded once: per matrix the tensor scale amax / (6 x 448), "
                           "per 16 values the UE4M3 scale of least squared error among half to four times "
                           "amax / 6, E2M1 to nearest")
-        return {"experts": {
+        experts = {
             "format": "nvfp4", "count": self.n_expert, "used": int(self.ck.text["num_experts_per_tok"]), "ff": self.ff,
-            "blob_bytes": self.blob, "layers": len(main), "mtp_layers": len(mtp), "source": "; ".join(source)}}
+            "blob_bytes": self.blob, "layers": len(main), "mtp_layers": len(mtp), "source": "; ".join(source)}
+        if self.nvfp4_layers:
+            experts["activation_scales"] = self.NVFP4_ACTIVATION_SCALES
+        return {"experts": experts}
 
 
 class HaruPlan(MoePlan):
+    NVFP4_ACTIVATION_SCALES = "Per-expert input_scale for gate/up and down activation quantization"
     LAYER_PREFIX = "lm.layers."
     V_HEADS = 64
     VISION = False

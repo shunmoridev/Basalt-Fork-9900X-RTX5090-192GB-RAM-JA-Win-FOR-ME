@@ -38,8 +38,6 @@ from model_file import COPY_CHUNK, Stream  # noqa: E402
 TYPE_BASE = 160          # engine type id of an EXL3 mul1 matrix: TYPE_BASE + 2 K
 ROLES = ("gate_proj", "up_proj", "down_proj")
 PARTS = ("trellis", "suh", "svh", "mul1")
-ITEMSIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U64": 8, "U32": 4,
-            "U16": 2, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1}   # safetensors dtypes -> bytes per value
 F16_MAX = 65504.0        # the largest finite fp16 value
 EXPERT = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(\w+)\.(\w+)")
 
@@ -64,7 +62,7 @@ class Exl3Checkpoint(C.Checkpoint):
         """Every tensor's byte range is exactly its shape's worth of values: the readers take counts from the shapes,
         so a short tensor would be read on into the one stored after it."""
         for k, (p, _, dt, shape, n) in self.t.items():
-            size = ITEMSIZE.get(dt)
+            size = S.SAFETENSORS_ITEMSIZE.get(dt)
             if size is None:
                 raise S.ConvertError(f"{k} in {p.name} is {dt}, a type this converter does not know the size of")
             want = size * int(np.prod(shape, dtype=np.int64))
@@ -122,7 +120,7 @@ class NgramTable:
         for k, v in head.items():   # every tensor's byte range is its shape's worth of values
             if k == "__metadata__":
                 continue
-            size = ITEMSIZE.get(v.get("dtype"))
+            size = S.SAFETENSORS_ITEMSIZE.get(v.get("dtype"))
             if size is None:
                 raise S.ConvertError(f"{k} in {self.path.name} is {v.get('dtype')}, a type this converter does not know the size of")
             a, b = v["data_offsets"]
@@ -142,7 +140,7 @@ class NgramTable:
                 raise S.ConvertError(f"{self.path}: expected one {dtype} {shape} tensor *{suffix}")
             a, b = found[0][1]["data_offsets"]
             return found[0][0], np.fromfile(self.path, dtype={"I64": "<i8", "F16": "<f2"}[dtype],
-                                            count=(b - a) // ITEMSIZE[dtype], offset=base + a)
+                                            count=(b - a) // S.SAFETENSORS_ITEMSIZE[dtype], offset=base + a)
 
         arch = kv.get("general.architecture", "")
         heads = NGRAM_HEADS
