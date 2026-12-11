@@ -14,7 +14,7 @@ Load optional F32 [E] blk.N.exp_probs_b.bias (also valid on the drafter). Canoni
 
 Expose a synchronous ModelSession call for ordered token ids, optional contiguous FP32 additive embedding rows, and final-position outputs. The session owns cache and recurrent state. Use ordinary text positions for all three rotary coordinates. Reuse the dense row-input path and force the final FFN for requested hidden outputs. One row serves a frame and multiple rows serve a prompt. No speculative state is needed. Read the exact output_norm result and use original BF16 head rows for floating-point PAD/EOP reductions. The quantized output head alone cannot reproduce those reductions. The caller needs ordinary vocabulary logits for sampling as well.
 
-The Python server drives an engine subprocess. Lane D can expose step(slot, token_id, extra_embedding=None) and prefill(slot, tokens, extras=None) through that transport. A float32 row for Haru occupies 12,288 bytes. Check lengths, ids and context before changing state. Run these calls serially per slot; clear a failed slot before retrying a partially executed device call.
+`BasaltSlot.prefill(rows)` sends ordered (token ID, optional embedding) pairs in one frame. `step(token_id, extra_embedding)` sends one position. Both return the final normalized hidden vector and cache the vocabulary logits with exact PAD and EOP entries for `logits(hidden)`. Each optional embedding row contains 3072 FP32 values. One worker serializes calls to the single-slot subprocess. Opening a slot resets its position. Local validation leaves the position unchanged, while a frame refused by the subprocess resets it to zero.
 
 ## Evidence
 
