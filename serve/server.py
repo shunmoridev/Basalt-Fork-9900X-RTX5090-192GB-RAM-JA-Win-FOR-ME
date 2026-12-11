@@ -613,8 +613,12 @@ def main() -> int:
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
                           Path(m.model).name if m.model else "basalt",
-                          int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
+                          int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0), m.idea_alias)
                          for m, _, file_engine, cli_engine in settings])
+    try:
+        registry.check_idea_aliases()
+    except ValueError as e:
+        fail(str(e))
     router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
@@ -677,6 +681,10 @@ def main() -> int:
             except ModelError as e:
                 cfgs.append(None)
                 refuse(i, str(e))
+        try:
+            registry.check_idea_aliases([cfg.get("model_name") or "basalt" for cfg in cfgs if cfg is not None])
+        except ValueError as e:
+            return give_up(str(e))
         ok = [i for i, c in enumerate(cfgs) if c is not None]
         if not ok:
             return give_up("no model passed its checks")

@@ -92,6 +92,13 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_idea_alias_belongs_to_one_model_entry(self):
+        entries = [{"model": "a.basalt", "idea-alias": "a-idea"}, {"model": "b.basalt"}]
+        cfg = conf({"version": 2, "models": entries})
+        settings = model_settings(build_parser(), ["--config", cfg])
+        self.assertEqual([a.idea_alias for a, _, _, _ in settings], ["a-idea", None])
+        self.assertTrue(all(not file_words and not cli_words for _, _, file_words, cli_words in settings))
+
     def test_loop_stop(self):
         self.assertFalse(parse([])[0].loop_stop)
         self.assertTrue(parse(["--loop-stop"])[0].loop_stop)

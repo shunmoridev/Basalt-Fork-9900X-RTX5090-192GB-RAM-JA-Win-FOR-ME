@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import unquote
 
 from serve import config, handler, server
 from serve.engine.errors import ModelUnavailable, ServerStarting
@@ -41,8 +42,8 @@ class Up(unittest.TestCase):
         self.router = Router([], shared=Shared(None), registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -57,6 +58,72 @@ class Up(unittest.TestCase):
 
     def register(self, index, name):
         self.router.add_service(service(name), index)
+
+
+class IdeaAlias(Up):
+    names = [("Alpha", "a.basalt", 0, "Alpha-idea"), ("Beta", "b.basalt")]
+
+    def test_listing_and_routing_share_the_registered_model(self):
+        for ready in (False, True):
+            if ready:
+                self.register(0, "Alpha")
+            rows = self.call("GET", "/v1/models")[1]["data"]
+            self.assertEqual([r["id"] for r in rows], ["Alpha", "Alpha-idea", "Beta"])
+            self.assertEqual(rows[1], {**rows[0], "id": "Alpha-idea"})
+            self.assertEqual(self.call("GET", "/v1/models/Alpha-idea")[1], rows[1])
+        self.assertIs(self.router.service_for("Alpha-idea"), self.router.service_for("Alpha"))
+        self.assertEqual(len(self.router.engines), 1)
+
+    def test_collisions_are_rejected(self):
+        for alias in ("Alpha", "Beta", "a.basalt", "b.basalt", "other-idea", "internal", ""):
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "idea-alias"):
+                registry = Registry([("Alpha", "a.basalt", 0, alias), ("Beta", "b.basalt", 0, "other-idea")])
+                registry.check_idea_aliases(["internal"])
+
+    def test_both_apis_generate_from_the_prefixed_last_user_message(self):
+        self.register(0, "Alpha")
+        self.registry.finish()
+        svc = self.router.front
+        messages = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"},
+                    {"role": "user", "content": [{"type": "text", "text": "latest"}]},
+                    {"role": "system", "content": "later instruction"}]
+        words = set()
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            req = {"messages": messages, "model": "Alpha", "seed": 0, "max_tokens": 64}
+            status, _, response = self.call("POST", path, req)
+            self.assertEqual(status, 200)
+            self.assertIsNone(response.getheader("X-Basalt-Idea-Word"))
+            plain = svc.tok.decode(svc.engine.last_prompt)
+            self.assertNotIn("連想のきっかけ", plain)
+            for stream in (False, True):
+                with mock.patch("builtins.print") as log:
+                    status, _, response = self.call("POST", path, {**req, "model": "Alpha-idea", "stream": stream})
+                self.assertEqual(status, 200)
+                word = unquote(response.getheader("X-Basalt-Idea-Word"))
+                self.assertTrue(word)
+                words.add(word)
+                self.assertTrue(any(" done " in str(call) and f"idea_word={word}" in str(call)
+                                    for call in log.call_args_list))
+                prefix = f"（連想のきっかけ: 「{word}」。必要なら自由に使ってください）\n"
+                self.assertEqual(svc.tok.decode(svc.engine.last_prompt), plain.replace("latest", prefix + "latest"))
+        self.assertEqual(len(words), 1)
+
+    def test_advancing_the_conversation_leaves_no_prefix_on_the_previous_turn(self):
+        self.register(0, "Alpha")
+        self.registry.finish()
+        req = {"model": "Alpha-idea", "messages": [{"role": "system", "content": "instructions"}]}
+        path = "/apply-template"
+        _, _, response = self.call("POST", path, req)
+        self.assertIsNone(response.getheader("X-Basalt-Idea-Word"))
+        req["messages"].append({"role": "user", "content": "first turn"})
+        _, first, response = self.call("POST", path, req)
+        self.assertIn(unquote(response.getheader("X-Basalt-Idea-Word")), first["prompt"])
+        req["messages"].extend([{"role": "assistant", "content": "reply"}, {"role": "user", "content": "next turn"}])
+        _, plain, _ = self.call("POST", path, {**req, "model": "Alpha"})
+        _, later, response = self.call("POST", path, req)
+        word = unquote(response.getheader("X-Basalt-Idea-Word"))
+        expected = plain["prompt"].replace("next turn", f"（連想のきっかけ: 「{word}」。必要なら自由に使ってください）\nnext turn")
+        self.assertEqual(later["prompt"], expected)
 
 
 class Loading(Up):

@@ -14,7 +14,7 @@ import uuid
 from contextlib import closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from serve.api import responses as responses_api
 from serve.api.logs import stream_logs
@@ -29,7 +29,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, apply_idea_prompt, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
@@ -160,6 +160,7 @@ def make_handler(target: Service | Router):
         disable_nagle_algorithm = True                      # streamed events go at once: no waiting for a coalesced segment
 
         watch_done = None                                   # stops this request's disconnect watcher
+        idea_word = None
         cancel = None                                       # set when the client left
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
@@ -194,6 +195,8 @@ def make_handler(target: Service | Router):
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+            if self.idea_word:
+                self.send_header("X-Basalt-Idea-Word", quote(self.idea_word))
             super().end_headers()
 
         def _open_live(self, rid: str, req: dict) -> None:
@@ -447,7 +450,8 @@ def make_handler(target: Service | Router):
                 asked = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
             self.send_header("Access-Control-Allow-Headers", asked)
             self.send_header("Access-Control-Max-Age", "600")
-            self.send_header("Access-Control-Expose-Headers", "X-Request-Id")    # readable by a page's script
+            exposed = "X-Request-Id, X-Basalt-Idea-Word" if self.idea_word else "X-Request-Id"
+            self.send_header("Access-Control-Expose-Headers", exposed)
 
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
@@ -637,7 +641,7 @@ def make_handler(target: Service | Router):
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
-                    models = router.models()
+                    models = router.listed_models()
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
             elif path.startswith("/v1/models/") or path.startswith("/models/"):
@@ -855,6 +859,11 @@ def make_handler(target: Service | Router):
                     return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
+                if requested is not None and requested == self.svc.idea_alias and path in (
+                        "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/apply-template"):
+                    checked_sampling({"seed": req.get("seed")})
+                    req, self.idea_word = apply_idea_prompt(req)
+                self.svc.request_ctx.idea_word = self.idea_word
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
@@ -923,6 +932,7 @@ def make_handler(target: Service | Router):
                 self._end_request()
 
         def _end_request(self) -> None:
+            self.idea_word = None
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.finish()
             if self.turn is not None:
@@ -1065,7 +1075,7 @@ def make_handler(target: Service | Router):
         def _one_model(self, name: str) -> None:
             """OpenAI's model retrieve (GET /v1/models/{id}): the row the list has for this id, else OpenAI's 404."""
             name = unquote(name).strip("/")
-            row = next((m for m in router.models() if m.get("id") == name), None)
+            row = next((m for m in router.listed_models() if m.get("id") == name), None)
             if row is None:
                 return self._json(404, {"error": {"type": "invalid_request_error", "param": None,
                                                   "message": f"The model '{name}' does not exist",
