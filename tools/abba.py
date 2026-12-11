@@ -20,6 +20,8 @@ Workloads (comma-separated):
   file:PATH  JSON lines {"messages": [...], "max_tokens"?, "temperature"?, ...}: each line one request, the
          fields after "messages" sent as they are
 
+chat, long and agent are greedy with a fixed seed unless --sampled; a file's lines keep their own sampling.
+
 Each request's decode rate is the server's `timings.predicted_per_second` (the engine's clock), or the client's
 tokens per second after the first token where the server gives none. Per request, the median over rounds; per arm
 against the baseline, the ratios' geometric mean (Geomean), the best (Peak) and the worst (Worst) request, the
@@ -67,7 +69,9 @@ AGENT_SESSIONS = (
      ("serve/server.py", "serve/startup.py", "serve/router.py", "serve/handler.py")),
 )
 AGENT_READ_LINES = 2000
-AGENT_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 1234}
+# Greedy by default: sampled drafts change the accepted lengths from run to run, which swamps a small A/B difference.
+GREEDY = {"temperature": 0, "seed": 1234}
+SAMPLED = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 1234}
 
 
 @dataclass
@@ -112,7 +116,7 @@ def read_file_result(path: str) -> str:
     return "\n".join(f"{i + 1}\t{line}" for i, line in enumerate(lines[:AGENT_READ_LINES]))
 
 
-def agent_requests() -> list[dict]:
+def agent_requests(sampling: dict = GREEDY) -> list[dict]:
     """One request after each tool result; a session's turns share their prefix as a real agent's do."""
     out = []
     for s, (task, files) in enumerate(AGENT_SESSIONS):
@@ -124,11 +128,11 @@ def agent_requests() -> list[dict]:
                     "name": "read_file", "arguments": json.dumps({"path": path})}}]},
                 {"role": "tool", "tool_call_id": call_id, "content": read_file_result(path)}]
             out.append({"name": f"agent{s}.{t}", "body": {"messages": messages, "tools": AGENT_TOOLS,
-                                                          "max_tokens": 256, **AGENT_SAMPLING}})
+                                                          "max_tokens": 256, **sampling}})
     return out
 
 
-def long_request() -> dict:
+def long_request(sampling: dict = GREEDY) -> dict:
     docs = sorted((ROOT / "docs").rglob("*.md"), key=lambda p: p.as_posix())
     text, size = [], 0
     for p in docs:
@@ -138,19 +142,20 @@ def long_request() -> dict:
         if size >= 28_000:
             break
     prompt = "".join(text)[:28_000] + "\n\nSummarize the documents above in five sentences."
-    return {"name": "long", "body": {"messages": [{"role": "user", "content": prompt}], "max_tokens": 256}}
+    return {"name": "long", "body": {"messages": [{"role": "user", "content": prompt}], "max_tokens": 256, **sampling}}
 
 
-def workload(spec: str, max_tokens: int) -> list[dict]:
+def workload(spec: str, max_tokens: int, sampling: dict = GREEDY) -> list[dict]:
     out = []
     for w in filter(None, spec.split(",")):
         if w == "chat":
             out += [{"name": f"chat{i}", "body": {"messages": [{"role": "user", "content": p}],
-                                                  "max_tokens": max_tokens}} for i, p in enumerate(CHAT_PROMPTS)]
+                                                  "max_tokens": max_tokens, **sampling}}
+                    for i, p in enumerate(CHAT_PROMPTS)]
         elif w == "long":
-            out.append(long_request())
+            out.append(long_request(sampling))
         elif w == "agent":
-            out += agent_requests()
+            out += agent_requests(sampling)
         elif w.startswith("file:"):
             for i, line in enumerate(Path(w[5:]).read_text(encoding="utf-8").splitlines()):
                 if line.strip():
@@ -356,9 +361,12 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
     ap.add_argument("arms", nargs="+", help="NAME:key=value,...; the first is the baseline")
     ap.add_argument("--config", type=Path, help="the server config (--config) every arm starts with")
-    ap.add_argument("--server-args", default="", help="server arguments for every arm, separated by ';'")
+    ap.add_argument("--server-args", default="", help="server arguments for every arm, separated by ';'; write --server-args=--flag;value when the first starts with --")
     ap.add_argument("--rounds", type=int, default=2, help="rounds; even counts give every arm each position equally")
     ap.add_argument("--workload", default="chat", help="chat, long, agent, file:PATH; comma-separated")
+    ap.add_argument("--sampled", action="store_true",
+                    help="chat, long and agent requests sample (temperature 1, top-p 0.95, top-k 20, fixed seed) "
+                         "instead of greedy")
     ap.add_argument("--max-tokens", type=int, default=512, help="max_tokens for chat and file requests without one")
     ap.add_argument("--port", type=int, default=18090)
     ap.add_argument("--python", default=sys.executable, help="the interpreter that runs serve.server")
@@ -378,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("abba: give at least two arms")
     for arm in arms:
         arm.rev = arm.rev or engine_version(arm.exe)
-    reqs = workload(a.workload, a.max_tokens)
+    reqs = workload(a.workload, a.max_tokens, SAMPLED if a.sampled else GREEDY)
     power = a.power_label or power_limit()
     runs: dict[str, list[list[dict]]] = {arm.name: [] for arm in arms}
     sequence = []

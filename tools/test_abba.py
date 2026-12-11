@@ -92,6 +92,12 @@ class Workloads(unittest.TestCase):
                 self.assertEqual(len(mb), len(ma) + 2)
         self.assertEqual(reqs, abba.agent_requests())
 
+    def test_builtins_greedy_unless_sampled(self):
+        for r in abba.workload("chat,long,agent", 64):
+            self.assertEqual(r["body"]["temperature"], 0)
+        for r in abba.workload("chat,long,agent", 64, abba.SAMPLED):
+            self.assertEqual(r["body"]["temperature"], 1.0)
+
     def test_file_lines_and_unknown(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "p.jsonl"
