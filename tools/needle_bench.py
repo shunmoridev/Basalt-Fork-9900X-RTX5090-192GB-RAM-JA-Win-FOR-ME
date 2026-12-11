@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -126,6 +127,29 @@ def ask(url: str, key: str, model: str, prompt: str, max_tokens: int, timeout: f
     return out["choices"][0]["message"].get("content") or "", int(out["usage"]["prompt_tokens"]), dt
 
 
+def prompt_tokens(a, model: str, chars: int, files: list[Path]) -> int:
+    """The prompt's token count for a haystack of `chars`, read from the 400 when it is over the context."""
+    try:
+        return ask(a.url, a.api_key, model, QUESTIONS[a.lang].format(text=haystack(files, chars)), 1, a.timeout)[1]
+    except urllib.error.HTTPError as e:
+        m = re.search(r"prompt \((\d+) tokens\)", e.read().decode(errors="replace"))
+        if not m:
+            raise
+        return int(m.group(1))
+
+
+def fit(tokens_of, budget: int, ratio: float, tries: int = 4) -> int:
+    """Characters whose text is at most `budget` tokens and within 3% of it: the haystack's mix of prose and code
+    changes the characters per token with its length, so one calibration does not carry to every length."""
+    chars = int(budget * ratio)
+    for _ in range(tries):
+        n = tokens_of(chars)
+        if budget * 0.97 <= n <= budget:
+            return chars
+        chars = int(chars * budget * (0.985 if n > budget else 1.0) / max(1, n))
+    return chars if tokens_of(chars) <= budget else int(chars * 0.95)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", default="http://127.0.0.1:8080")
@@ -159,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"needle: {model} at {a.url}, context {max_context}, {ratio:.2f} chars per token, {len(files)} files",
           flush=True)
 
-    results = []
+    results, fitted = [], {}
     for length in lengths:
         for depth in depths:
             row = {"length": length, "depth": depth, "lang": a.lang}
@@ -168,8 +192,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{length:>8}  {depth:>5.1f}%  skipped: {row['skipped']}", flush=True)
                 results.append(row)
                 continue
+            if length not in fitted:
+                fitted[length] = fit(lambda chars: prompt_tokens(a, model, chars, files) - overhead,
+                                     int(length * HEADROOM) - overhead - 32, ratio)
             seed = a.seed * 1_000_003 + length * 101 + int(depth * 10)
-            text = haystack(files, int((length * HEADROOM - overhead - 32) * ratio))
+            text = haystack(files, fitted[length])
             word = code_word(seed, text)
             prompt = QUESTIONS[a.lang].format(text=insert_needle(text, NEEDLES[a.lang].format(word=word), depth))
             try:
